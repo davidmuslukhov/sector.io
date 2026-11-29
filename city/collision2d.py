@@ -10,6 +10,7 @@ COLLIDER_BUILDING = 1
 COLLIDER_HOUSE = 2
 COLLIDER_PILLAR = 3
 COLLIDER_PROP = 4
+COLLIDER_TRAFFIC = 5
 
 # Wall-slide response (shared by player + CPD cruisers).
 WALL_RESTITUTION = 0.22

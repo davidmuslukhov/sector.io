@@ -1,13 +1,20 @@
-"""Chicago PD pursuit AI, health HUD, and game-over loop (2× scale)."""
+"""Chicago PD pursuit AI, wanted stars, health HUD, and game-over loop (2× scale)."""
 
 from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 from direct.gui.OnscreenText import OnscreenText
 from panda3d.core import (
     CardMaker,
     ColorBlendAttrib,
+    Geom,
+    GeomNode,
+    GeomTriangles,
+    GeomVertexData,
+    GeomVertexFormat,
+    GeomVertexWriter,
     LineSegs,
     NodePath,
     TextNode,
@@ -26,6 +33,7 @@ from city.collision2d import (
     COLLIDER_BUILDING,
     COLLIDER_HOUSE,
     COLLIDER_PILLAR,
+    COLLIDER_TRAFFIC,
     COP_HALF_L,
     COP_HALF_W,
     PLAYER_HALF_L,
@@ -33,6 +41,7 @@ from city.collision2d import (
     CollisionWorld2D,
     OBB2D,
     resolve_static_world_collisions,
+    sat_overlap,
 )
 from city.mesh import _dist2_point_segment, cpd_cruiser_template
 from city.road_graph import TrafficLanesGraph, build_traffic_lanes_graph
@@ -49,7 +58,7 @@ SPAWN_MIN = 18.0
 SPAWN_MAX = 28.0
 DESPAWN_DIST = 40.0
 CLOSE_RANGE = 3.5
-# Pursuit cap as a fraction of the player's current world speed.
+# Legacy fraction kept as a soft chase assist under tier caps.
 PLAYER_SPEED_FACTOR = 0.9
 # Slow crawl floor (world u/s) so idle/spawn approach still works.
 SPEED_FLOOR = 0.2
@@ -63,7 +72,60 @@ PURSUIT_INDICATOR_DIST = 15.0
 STROBE_INTERVAL = 0.18
 SHAKE_DURATION = 0.22
 PREDICT_LEAD = 1.2
-UNIT_COUNT = 4
+UNIT_COUNT = 8  # pool size = 5-star max active cruisers
+
+# Wanted-level escalation / decay (world units @ 2× scale).
+EVASION_RANGE = 65.0
+EVASION_DROP_TIME = 20.0
+# Spec: > 3.5 u/s. Off-road crawl (0.5×) rarely reaches that, so we also accept
+# a practical reckless floor (~75 km/h ≈ 0.55 u/s) while off pavement.
+OFF_ROAD_HEAT_SPEED = 3.5
+OFF_ROAD_HEAT_SPEED_PRACTICAL = 0.55
+TRAFFIC_HIT_WINDOW = 15.0
+TRAFFIC_HITS_FOR_2 = 3
+STAR2_SURVIVE = 30.0
+STAR3_SURVIVE = 45.0
+STAR4_SURVIVE = 60.0
+STAR5_TOTAL_PURSUIT = 150.0  # 2.5 minutes without escaping
+MAJOR_IMPACTS_FOR_4 = 5
+COP_HITS_FOR_3 = 2
+TRAFFIC_HIT_COOLDOWN = 0.55
+OFF_ROAD_HEAT_COOLDOWN = 4.0
+TRAFFIC_HALF_L = _CAR_LENGTH * 0.5
+TRAFFIC_HALF_W = _CAR_WIDTH * 0.5
+
+# Star HUD (aspect2d top-right cluster).
+STAR_HUD_POS = (1.12, 0.0, 0.88)
+STAR_SPACING = 0.065
+STAR_STROBE = 0.20
+STAR_EVADE_HZ = 1.2
+_STAR_INACTIVE = (0.25, 0.28, 0.34, 0.55)
+_STAR_ACTIVE = (1.0, 0.84, 0.15, 1.0)
+_STAR_RED = (1.0, 0.15, 0.15, 1.0)
+_STAR_BLUE = (0.15, 0.55, 1.0, 1.0)
+_STAR_WHITE = (1.0, 1.0, 1.0, 1.0)
+_STAR_SILVER = (0.72, 0.76, 0.82, 1.0)
+
+
+@dataclass(frozen=True)
+class StarTier:
+    max_cruisers: int
+    express_speed: float
+    city_speed: float
+    ram_speed: float
+    spawn_min: float
+    spawn_max: float
+    aggression: float  # 0..1 tactic intensity
+
+
+STAR_TIERS: dict[int, StarTier] = {
+    0: StarTier(0, 0.0, 0.0, 0.0, SPAWN_MIN, SPAWN_MAX, 0.0),
+    1: StarTier(1, 4.6, 3.2, 3.6, 24.0, 32.0, 0.15),
+    2: StarTier(2, 5.0, 3.5, 4.0, 20.0, 28.0, 0.30),
+    3: StarTier(4, 5.4, 3.9, 4.4, 18.0, 25.0, 0.55),
+    4: StarTier(6, 5.9, 4.3, 4.9, 16.0, 22.0, 0.80),
+    5: StarTier(8, 6.5, 4.8, 5.5, 15.0, 20.0, 1.00),
+}
 
 # Whisker wall-avoidance (close-range alley / yard intercept).
 WHISKER_LEN = 0.85
@@ -111,6 +173,190 @@ _TIER_CRITICAL = (
     (1.0, 0.15, 0.12, 1.0),
 )
 _BAR_UNLIT = (0.20, 0.22, 0.26, 0.6)
+
+
+class WantedLevelManager:
+    """1–5 star heat state machine: escalate on crimes, decay when evading."""
+
+    def __init__(self, pursuit: "PolicePursuitManager") -> None:
+        self.pursuit = pursuit
+        self.wanted_stars = 0
+        self.evasion_timer = 0.0
+        self.tier_pursuit_timer = 0.0
+        self.total_pursuit_timer = 0.0
+        self.traffic_hit_times: list[float] = []
+        self.cop_hits_at_tier = 0
+        self.major_impacts = 0
+        self._traffic_cd = 0.0
+        self._offroad_cd = 0.0
+        self._colliding = False
+        self._frozen = False
+
+    def reset(self) -> None:
+        self.wanted_stars = 0
+        self.evasion_timer = 0.0
+        self.tier_pursuit_timer = 0.0
+        self.total_pursuit_timer = 0.0
+        self.traffic_hit_times.clear()
+        self.cop_hits_at_tier = 0
+        self.major_impacts = 0
+        self._traffic_cd = 0.0
+        self._offroad_cd = 0.0
+        self._colliding = False
+        self._frozen = False
+
+    def freeze(self) -> None:
+        self._frozen = True
+
+    @property
+    def tier(self) -> StarTier:
+        return STAR_TIERS[self.wanted_stars]
+
+    def set_stars(self, stars: int) -> None:
+        stars = max(0, min(5, int(stars)))
+        if stars == self.wanted_stars:
+            return
+        prev = self.wanted_stars
+        self.wanted_stars = stars
+        self.tier_pursuit_timer = 0.0
+        self.cop_hits_at_tier = 0
+        if stars == 0:
+            self.evasion_timer = 0.0
+            self.total_pursuit_timer = 0.0
+            self.major_impacts = 0
+            self.traffic_hit_times.clear()
+        elif stars > prev:
+            # Fresh heat — pursuit is active again.
+            self.evasion_timer = 0.0
+        self.pursuit._on_wanted_stars_changed(prev, stars)
+
+    def _bump(self, to_star: int) -> None:
+        if self._frozen:
+            return
+        if to_star > self.wanted_stars:
+            self.set_stars(to_star)
+
+    def notify_traffic_collision(self, now: float) -> None:
+        if self._frozen or self._traffic_cd > 0.0:
+            return
+        self._traffic_cd = TRAFFIC_HIT_COOLDOWN
+        self._colliding = True
+        self.traffic_hit_times.append(now)
+        cutoff = now - TRAFFIC_HIT_WINDOW
+        self.traffic_hit_times = [t for t in self.traffic_hit_times if t >= cutoff]
+        self.major_impacts += 1
+        if self.wanted_stars == 0:
+            self._bump(1)
+        elif self.wanted_stars == 1 and len(self.traffic_hit_times) >= TRAFFIC_HITS_FOR_2:
+            self._bump(2)
+        self._try_major_impact_escalate()
+
+    def notify_police_collision(self) -> None:
+        if self._frozen:
+            return
+        self._colliding = True
+        self.major_impacts += 1
+        if self.wanted_stars == 0:
+            self._bump(1)
+            return
+        if self.wanted_stars == 1:
+            self._bump(2)
+            return
+        self.cop_hits_at_tier += 1
+        if self.wanted_stars == 2 and self.cop_hits_at_tier >= COP_HITS_FOR_3:
+            self._bump(3)
+        self._try_major_impact_escalate()
+
+    def notify_offroad_reckless(self) -> None:
+        if self._frozen or self._offroad_cd > 0.0:
+            return
+        if self.wanted_stars == 0:
+            self._offroad_cd = OFF_ROAD_HEAT_COOLDOWN
+            self._bump(1)
+
+    def _try_major_impact_escalate(self) -> None:
+        if self.wanted_stars == 3 and self.major_impacts >= MAJOR_IMPACTS_FOR_4:
+            self._bump(4)
+
+    def update_wanted_system(
+        self,
+        dt: float,
+        *,
+        min_cop_dist: float,
+        player_speed_u: float,
+        on_road: bool,
+        colliding: bool,
+    ) -> None:
+        if self._frozen:
+            return
+
+        self._traffic_cd = max(0.0, self._traffic_cd - dt)
+        self._offroad_cd = max(0.0, self._offroad_cd - dt)
+        self._colliding = colliding
+
+        if not on_road and player_speed_u > min(
+            OFF_ROAD_HEAT_SPEED, OFF_ROAD_HEAT_SPEED_PRACTICAL
+        ):
+            self.notify_offroad_reckless()
+
+        cops_near = (
+            self.wanted_stars > 0
+            and min_cop_dist <= EVASION_RANGE
+            and math.isfinite(min_cop_dist)
+        )
+        if cops_near:
+            self.evasion_timer = 0.0
+            self.tier_pursuit_timer += dt
+            self.total_pursuit_timer += dt
+            self._check_survive_escalation()
+            return
+
+        # No cops in proximity (or none active) — tick evasion cooldown.
+        if self.wanted_stars <= 0:
+            self.evasion_timer = 0.0
+            return
+        if colliding:
+            return
+        self.evasion_timer += dt
+        if self.evasion_timer >= EVASION_DROP_TIME:
+            self.evasion_timer = 0.0
+            self.set_stars(self.wanted_stars - 1)
+
+    def _check_survive_escalation(self) -> None:
+        stars = self.wanted_stars
+        t = self.tier_pursuit_timer
+        if stars == 2 and t >= STAR2_SURVIVE:
+            self._bump(3)
+        elif stars == 3 and t >= STAR3_SURVIVE:
+            self._bump(4)
+        elif stars == 4 and (
+            t >= STAR4_SURVIVE or self.total_pursuit_timer >= STAR5_TOTAL_PURSUIT
+        ):
+            self._bump(5)
+
+
+def _make_star_geom(outer_r: float = 0.028, inner_r: float = 0.012) -> NodePath:
+    """Procedural filled 5-point star in the XZ plane (aspect2d)."""
+    fmt = GeomVertexFormat.getV3()
+    vdata = GeomVertexData("wanted-star", fmt, Geom.UHStatic)
+    writer = GeomVertexWriter(vdata, "vertex")
+    writer.addData3(0.0, 0.0, 0.0)
+    pts: list[tuple[float, float]] = []
+    for i in range(10):
+        ang = math.radians(-90.0 + i * 36.0)
+        r = outer_r if i % 2 == 0 else inner_r
+        pts.append((r * math.cos(ang), r * math.sin(ang)))
+        writer.addData3(pts[-1][0], 0.0, pts[-1][1])
+    tris = GeomTriangles(Geom.UHStatic)
+    for i in range(10):
+        tris.addVertices(0, i + 1, ((i + 1) % 10) + 1)
+    geom = Geom(vdata)
+    geom.addPrimitive(tris)
+    node = GeomNode("wanted-star-geom")
+    node.addGeom(geom)
+    np = NodePath(node)
+    np.setTransparency(TransparencyAttrib.MAlpha)
+    return np
 
 
 class PoliceCruiser:
@@ -214,6 +460,20 @@ class PoliceCruiser:
             tag=self,
         )
 
+    def set_lightbars(self, *, enabled: bool) -> None:
+        """Toggle roof lightbar / ground pools (off when heat clears)."""
+        if not enabled:
+            if not self._lightbar_red.isEmpty():
+                self._lightbar_red.setColorScale(0.05, 0.05, 0.05, 1)
+            if not self._lightbar_blue.isEmpty():
+                self._lightbar_blue.setColorScale(0.05, 0.05, 0.05, 1)
+            if not self._pool_red.isEmpty():
+                self._pool_red.hide()
+            if not self._pool_blue.isEmpty():
+                self._pool_blue.hide()
+            return
+        self.update_strobes(0.0)
+
     def update_strobes(self, dt: float) -> None:
         if not self._active:
             return
@@ -273,10 +533,12 @@ class PolicePursuitManager:
         self.collision = collision_world or CollisionWorld2D()
         self.app._collision_world = self.collision
         self.app._traffic_lanes_graph = self.graph
+        self._express_segs = self._build_express_segs(arterials)
 
         parent = getattr(app, "_fleet_root", None) or app.render
+        pool = max(UNIT_COUNT, int(unit_count))
         self.cruisers: list[PoliceCruiser] = [
-            PoliceCruiser(app, road_top, parent=parent) for _ in range(unit_count)
+            PoliceCruiser(app, road_top, parent=parent) for _ in range(pool)
         ]
 
         self.player_health = MAX_HEALTH
@@ -295,14 +557,69 @@ class PolicePursuitManager:
         self._radar_pulse_t = 0.0
         self._hitbox_debug = False
         self._hitbox_debug_np: NodePath | None = None
+        self.spawn_min = SPAWN_MIN
+        self.spawn_max = SPAWN_MAX
+        self._pending_despawn: set[int] = set()
+        self.wanted = WantedLevelManager(self)
         self._setup_hud()
-        self._seed_all()
+        # Start at 0 stars — no active pursuit until heat is earned.
+        self._deactivate_all_cruisers()
 
         app.taskMgr.add(self.update_police_ai, "police-pursuit-ai")
         app.accept("r", self._on_restart_key)
         app.accept("R", self._on_restart_key)
         app.accept("f3", self._toggle_hitbox_debug)
         app.accept("F3", self._toggle_hitbox_debug)
+
+    @staticmethod
+    def _build_express_segs(
+        arterials: list[dict],
+    ) -> list[tuple[float, float, float, float, float]]:
+        segs: list[tuple[float, float, float, float, float]] = []
+        for arterial in arterials:
+            if str(arterial.get("layer", "")) != "expressway":
+                continue
+            pts = list(arterial.get("points") or ())
+            if len(pts) < 2:
+                continue
+            half = float(arterial.get("width", 2.0)) * 0.5 + ROAD_SHOULDER
+            for i in range(len(pts) - 1):
+                segs.append(
+                    (
+                        float(pts[i][0]),
+                        float(pts[i][1]),
+                        float(pts[i + 1][0]),
+                        float(pts[i + 1][1]),
+                        half,
+                    )
+                )
+        return segs
+
+    def _deactivate_all_cruisers(self) -> None:
+        self._pending_despawn.clear()
+        for cruiser in self.cruisers:
+            cruiser.deactivate()
+
+    def _on_wanted_stars_changed(self, prev: int, stars: int) -> None:
+        tier = STAR_TIERS[stars]
+        self.spawn_min = tier.spawn_min
+        self.spawn_max = tier.spawn_max
+        if stars == 0:
+            # Disengage: kill lightbars, despawn once far enough off-screen.
+            for i, cruiser in enumerate(self.cruisers):
+                if cruiser.active:
+                    cruiser.set_lightbars(enabled=False)
+                    self._pending_despawn.add(i)
+            return
+        if stars > prev:
+            self._sync_cruiser_count(tier.max_cruisers)
+        else:
+            # Dropping stars — mark excess units for soft despawn.
+            active_idx = [i for i, c in enumerate(self.cruisers) if c.active]
+            excess = len(active_idx) - tier.max_cruisers
+            if excess > 0:
+                for i in active_idx[-excess:]:
+                    self._pending_despawn.add(i)
 
     # ------------------------------------------------------------------ HUD
     def _setup_hud(self) -> None:
@@ -347,6 +664,7 @@ class PolicePursuitManager:
         self._setup_pursuit_arrow()
 
         self._setup_proximity_hud()
+        self._setup_wanted_hud()
 
         self._game_over_root = a2d.attachNewNode("game-over")
         cm3 = CardMaker("go-panel")
@@ -406,8 +724,53 @@ class PolicePursuitManager:
 
         self._refresh_health_hud(force=True)
         self._apply_proximity_tier(_TIER_DISTANT, force=True)
+        self._refresh_wanted_hud(force=True)
         # Hidden until Enter car mode (app shows them).
         self.hide_tactical_hud()
+
+    def _setup_wanted_hud(self) -> None:
+        """Top-right 5-star wanted meter with pursuit strobe / evasion pulse."""
+        self._wanted_root = self.app.aspect2d.attachNewNode("wanted-star-meter")
+        self._wanted_root.setPos(*STAR_HUD_POS)
+
+        pill_w = STAR_SPACING * 4 + 0.09
+        pill_h = 0.055
+        cm = CardMaker("wanted-pill")
+        cm.setFrame(-pill_w * 0.5, pill_w * 0.5, -pill_h * 0.5, pill_h * 0.5)
+        pill = self._wanted_root.attachNewNode(cm.generate())
+        pill.setColor(0.06, 0.08, 0.11, 0.72)
+        pill.setTransparency(TransparencyAttrib.MAlpha)
+        pill.setBin("fixed", 50)
+
+        self._wanted_stars_np: list[NodePath] = []
+        origin_x = -2.0 * STAR_SPACING
+        for i in range(5):
+            star = _make_star_geom()
+            star.reparentTo(self._wanted_root)
+            star.setPos(origin_x + i * STAR_SPACING, 0.0, 0.0)
+            star.setColor(*_STAR_INACTIVE)
+            star.setBin("fixed", 51)
+            self._wanted_stars_np.append(star)
+
+        # Slim evasion cooldown bar under the stars.
+        bar_w = pill_w * 0.92
+        cm_bg = CardMaker("wanted-cd-bg")
+        cm_bg.setFrame(-bar_w * 0.5, bar_w * 0.5, -0.006, 0.006)
+        self._wanted_cd_bg = self._wanted_root.attachNewNode(cm_bg.generate())
+        self._wanted_cd_bg.setPos(0.0, 0.0, -0.042)
+        self._wanted_cd_bg.setColor(0.12, 0.14, 0.18, 0.55)
+        self._wanted_cd_bg.setTransparency(TransparencyAttrib.MAlpha)
+        self._wanted_cd_bg.setBin("fixed", 50)
+        cm_fill = CardMaker("wanted-cd-fill")
+        cm_fill.setFrame(0.0, bar_w, -0.0045, 0.0045)
+        self._wanted_cd_fill = self._wanted_root.attachNewNode(cm_fill.generate())
+        self._wanted_cd_fill.setPos(-bar_w * 0.5, 0.0, -0.042)
+        self._wanted_cd_fill.setColor(0.75, 0.78, 0.85, 0.85)
+        self._wanted_cd_fill.setTransparency(TransparencyAttrib.MAlpha)
+        self._wanted_cd_fill.setBin("fixed", 51)
+        self._wanted_cd_bar_w = bar_w
+        self._wanted_cd_bg.hide()
+        self._wanted_cd_fill.hide()
 
     def _setup_proximity_hud(self) -> None:
         """Police proximity scanner — bracketed threat tier, no exact coords."""
@@ -532,6 +895,7 @@ class PolicePursuitManager:
         self._health_bg.show()
         self._health_fill.show()
         self._health_text.show()
+        self._wanted_root.show()
         if not self.game_over:
             self._radar_root.show()
 
@@ -539,9 +903,51 @@ class PolicePursuitManager:
         self._health_bg.hide()
         self._health_fill.hide()
         self._health_text.hide()
+        self._wanted_root.hide()
         self._radar_root.hide()
         self._pursuit_text.hide()
         self._pursuit_arrow_root.hide()
+
+    def _refresh_wanted_hud(self, *, force: bool = False) -> None:
+        del force
+        stars = self.wanted.wanted_stars
+        evade_t = self.wanted.evasion_timer
+        t = self.app.clock.getFrameTime()
+
+        if stars <= 0:
+            for star in self._wanted_stars_np:
+                star.setColor(
+                    _STAR_INACTIVE[0],
+                    _STAR_INACTIVE[1],
+                    _STAR_INACTIVE[2],
+                    0.25,
+                )
+            self._wanted_cd_bg.hide()
+            self._wanted_cd_fill.hide()
+            return
+
+        # Active pursuit strobe vs evasion cooldown pulse.
+        if evade_t <= 0.0:
+            phase = int(t / STAR_STROBE) % 3
+            lit = (_STAR_RED, _STAR_BLUE, _STAR_WHITE)[phase]
+            self._wanted_cd_bg.hide()
+            self._wanted_cd_fill.hide()
+        else:
+            # 1.2 Hz alpha pulse between 0.35 and 0.85.
+            pulse = 0.35 + 0.50 * (
+                0.5 + 0.5 * math.sin(t * math.tau * STAR_EVADE_HZ)
+            )
+            lit = (_STAR_SILVER[0], _STAR_SILVER[1], _STAR_SILVER[2], pulse)
+            frac = max(0.0, min(1.0, evade_t / EVASION_DROP_TIME))
+            self._wanted_cd_bg.show()
+            self._wanted_cd_fill.show()
+            self._wanted_cd_fill.setScale(frac, 1.0, 1.0)
+
+        for i, star in enumerate(self._wanted_stars_np):
+            if i < stars:
+                star.setColor(*lit)
+            else:
+                star.setColor(*_STAR_INACTIVE)
 
     def _refresh_health_hud(self, *, force: bool = False) -> None:
         hp = self.player_health
@@ -702,6 +1108,36 @@ class PolicePursuitManager:
 
     # ----------------------------------------------------------- Spawning
     def _seed_all(self) -> None:
+        """Activate up to the current star-tier cruiser cap around the player."""
+        self._deactivate_all_cruisers()
+        self._sync_cruiser_count(self.wanted.tier.max_cruisers)
+
+    def _sync_cruiser_count(self, target: int) -> None:
+        target = max(0, min(target, len(self.cruisers)))
+        active = [c for c in self.cruisers if c.active]
+        # Drop pending-despawn flags for units we still need.
+        if target > 0:
+            keep = {id(c) for c in active[:target]}
+            self._pending_despawn = {
+                i
+                for i in self._pending_despawn
+                if id(self.cruisers[i]) not in keep
+            }
+        while len(active) < target:
+            spawned = self._spawn_one_cruiser()
+            if spawned is None:
+                break
+            active.append(spawned)
+        # Excess: soft-despawn (handled in AI tick when far / stars==0).
+        if len(active) > target:
+            for cruiser in active[target:]:
+                idx = self.cruisers.index(cruiser)
+                self._pending_despawn.add(idx)
+
+    def _spawn_one_cruiser(self) -> PoliceCruiser | None:
+        inactive = next((c for c in self.cruisers if not c.active), None)
+        if inactive is None:
+            return None
         player = getattr(self.app, "_player_car", None)
         px = py = 0.0
         hx, hy = 0.0, -1.0
@@ -709,17 +1145,19 @@ class PolicePursuitManager:
             px, py = player._car_pos[0], player._car_pos[1]
             rad = math.radians(player._car_heading)
             hx, hy = math.cos(rad), math.sin(rad)
-        used: set[int] = set()
-        for cruiser in self.cruisers:
-            nid = self._pick_spawn_node(px, py, hx, hy, used)
-            if nid is None:
-                cruiser.deactivate()
-                continue
-            used.add(nid)
-            node = self.graph.nodes[nid]
-            heading = math.degrees(math.atan2(py - node.y, px - node.x))
-            cruiser.activate(node.x, node.y, heading)
-            cruiser.target_node = self._pick_next_node(cruiser, px, py, 0.0, 0.0)
+        used = {
+            c.target_node
+            for c in self.cruisers
+            if c.active and c.target_node is not None
+        }
+        nid = self._pick_spawn_node(px, py, hx, hy, used)
+        if nid is None:
+            return None
+        node = self.graph.nodes[nid]
+        heading = math.degrees(math.atan2(py - node.y, px - node.x))
+        inactive.activate(node.x, node.y, heading)
+        inactive.target_node = self._pick_next_node(inactive, px, py, 0.0, 0.0)
+        return inactive
 
     def _pick_spawn_node(
         self,
@@ -729,18 +1167,23 @@ class PolicePursuitManager:
         hy: float,
         used: set[int],
     ) -> int | None:
-        candidates = self.graph.nodes_in_ring(px, py, SPAWN_MIN, SPAWN_MAX)
+        spawn_min = self.spawn_min
+        spawn_max = self.spawn_max
+        mid = 0.5 * (spawn_min + spawn_max)
+        candidates = self.graph.nodes_in_ring(px, py, spawn_min, spawn_max)
         if not candidates:
-            # Fallback: nearest nodes outside SPAWN_MIN.
+            # Fallback: nearest nodes outside spawn_min.
             scored = []
             for n in self.graph.nodes:
                 d = math.hypot(n.x - px, n.y - py)
-                if d < SPAWN_MIN:
+                if d < spawn_min:
                     continue
-                scored.append((abs(d - 22.0), n.id))
+                scored.append((abs(d - mid), n.id))
             scored.sort()
             candidates = [i for _, i in scored[:40]]
-        # Prefer flanks / ahead of travel.
+        aggression = self.wanted.tier.aggression
+        stars = self.wanted.wanted_stars
+        # Prefer flanks / ahead of travel; 3+ stars bias hard to the nose.
         ranked: list[tuple[float, int]] = []
         for nid in candidates:
             if nid in used:
@@ -749,14 +1192,34 @@ class PolicePursuitManager:
             dx, dy = n.x - px, n.y - py
             d = math.hypot(dx, dy) or 1.0
             ahead = (dx * hx + dy * hy) / d
-            # Score: prefer forward hemisphere, slight random.
-            ranked.append((-ahead + random.uniform(-0.15, 0.15), nid))
+            side = abs(-dx * hy + dy * hx) / d
+            if stars >= 5:
+                # Swarm: value surrounding angles, not just forward.
+                score = -0.35 * ahead - 0.45 * side + random.uniform(-0.2, 0.2)
+            elif stars >= 3:
+                # Flanking ahead of heading vector.
+                score = -ahead * (1.0 + aggression) - 0.35 * side + random.uniform(
+                    -0.12, 0.12
+                )
+            else:
+                score = -ahead + random.uniform(-0.15, 0.15)
+            ranked.append((score, nid))
         if not ranked:
             return None
         ranked.sort()
         return ranked[0][1]
 
     def _recycle(self, cruiser: PoliceCruiser) -> None:
+        idx = self.cruisers.index(cruiser)
+        if idx in self._pending_despawn or self.wanted.wanted_stars <= 0:
+            self._pending_despawn.discard(idx)
+            cruiser.deactivate()
+            return
+        # Stay within star-tier fleet size.
+        active_n = sum(1 for c in self.cruisers if c.active)
+        if active_n > self.wanted.tier.max_cruisers:
+            cruiser.deactivate()
+            return
         player = getattr(self.app, "_player_car", None)
         if player is None:
             cruiser.deactivate()
@@ -769,7 +1232,6 @@ class PolicePursuitManager:
             for c in self.cruisers
             if c is not cruiser and c.active and c.target_node is not None
         }
-        # Also avoid current cruiser positions.
         nid = self._pick_spawn_node(px, py, hx, hy, used)
         if nid is None:
             cruiser.deactivate()
@@ -816,9 +1278,33 @@ class PolicePursuitManager:
             return self.graph.nearest_node(pred_x, pred_y, max_dist=40.0)
         return best[1]
 
-    def _cop_max_speed(self, player_speed_u: float) -> float:
-        """Max pursuit speed: 0.9× player world speed (with a small floor)."""
-        return max(SPEED_FLOOR, PLAYER_SPEED_FACTOR * abs(player_speed_u))
+    def _player_on_expressway(self, px: float, py: float) -> bool:
+        for ax, ay, bx, by, half_w in self._express_segs:
+            d2, _qx, _qy = _dist2_point_segment(px, py, ax, ay, bx, by)
+            if d2 <= half_w * half_w:
+                return True
+        return False
+
+    def _cop_max_speed(
+        self,
+        player_speed_u: float,
+        *,
+        dist: float,
+        on_expressway: bool,
+    ) -> float:
+        """Star-tier pursuit caps: expressway / city / close-range ramming."""
+        tier = self.wanted.tier
+        if tier.max_cruisers <= 0:
+            return SPEED_FLOOR
+        if dist <= CLOSE_RANGE:
+            cap = tier.ram_speed
+        elif on_expressway:
+            cap = tier.express_speed
+        else:
+            cap = tier.city_speed
+        # Never lag far behind a blazing player; still respect the tier floor.
+        assist = PLAYER_SPEED_FACTOR * abs(player_speed_u)
+        return max(SPEED_FLOOR, min(cap * 1.15, max(cap, assist)))
 
     def _cruiser_on_road(self, cruiser: PoliceCruiser) -> bool:
         """True when the cruiser is on/near any drivable pavement (incl. minors)."""
@@ -1047,6 +1533,34 @@ class PolicePursuitManager:
         np.setBin("fixed", 60)
         self._hitbox_debug_np = np
 
+    def _scan_traffic_collisions(self, player, player_obb: OBB2D) -> bool:
+        """Detect player vs civilian AI traffic (COLLIDER_TRAFFIC). Returns hit."""
+        del player
+        cars = getattr(self.app, "_cars", None) or ()
+        px, py = player_obb.x, player_obb.y
+        now = self.app.clock.getFrameTime()
+        for car in cars:
+            cx = car._car_pos[0]
+            cy = car._car_pos[1]
+            if abs(cx - px) > 0.35 or abs(cy - py) > 0.35:
+                continue
+            if math.hypot(cx - px, cy - py) > 0.28:
+                continue
+            heading = float(getattr(car, "_car_heading", 0.0))
+            traffic = OBB2D(
+                cx,
+                cy,
+                TRAFFIC_HALF_L,
+                TRAFFIC_HALF_W,
+                heading,
+                tag=COLLIDER_TRAFFIC,
+            )
+            if sat_overlap(player_obb, traffic) is None:
+                continue
+            self.wanted.notify_traffic_collision(now)
+            return True
+        return False
+
     def update_police_ai(self, task):
         dt = min(self.app.clock.getDt(), 0.05)
         if dt <= 0.0:
@@ -1067,6 +1581,7 @@ class PolicePursuitManager:
 
         self._update_effects(dt)
         self._refresh_health_hud()
+        self._refresh_wanted_hud()
         if not self.game_over:
             self._update_proximity_hud(dt, player)
 
@@ -1082,7 +1597,10 @@ class PolicePursuitManager:
 
         px, py = player._car_pos[0], player._car_pos[1]
         pvx, pvy = self._player_vel_world(player)
+        player_speed_u = math.hypot(pvx, pvy)
+        on_expressway = self._player_on_expressway(px, py)
         pursuit_near = False
+        colliding = False
 
         # ---- 1) Player OBB (static already solved in PlayerCar.update) ----
         player_obb = OBB2D(
@@ -1096,30 +1614,66 @@ class PolicePursuitManager:
             tag=player,
         )
 
-        for cruiser in self.cruisers:
+        # Civilian traffic heat (COLLIDER_TRAFFIC).
+        if self._scan_traffic_collisions(player, player_obb):
+            colliding = True
+
+        # Keep fleet sized to current star tier (spawn reinforcements).
+        if self.wanted.wanted_stars > 0:
+            need = self.wanted.tier.max_cruisers
+            active_n = sum(1 for c in self.cruisers if c.active)
+            if active_n < need:
+                self._sync_cruiser_count(need)
+
+        for idx, cruiser in enumerate(self.cruisers):
             if not cruiser.active:
                 continue
             cruiser.attack_cooldown_timer = max(0.0, cruiser.attack_cooldown_timer - dt)
-            cruiser.update_strobes(dt)
+            lights_on = (
+                self.wanted.wanted_stars > 0 and idx not in self._pending_despawn
+            )
+            if lights_on:
+                cruiser.update_strobes(dt)
+            else:
+                cruiser.set_lightbars(enabled=False)
             cruiser._refresh_lamps()
 
             dx = cruiser.pos[0] - px
             dy = cruiser.pos[1] - py
             dist = math.hypot(dx, dy)
+
+            # Soft despawn when cooling out / excess units / far recycle.
+            if idx in self._pending_despawn and (
+                dist > EVASION_RANGE or self.wanted.wanted_stars <= 0
+            ):
+                self._pending_despawn.discard(idx)
+                cruiser.deactivate()
+                continue
             if dist > DESPAWN_DIST:
                 self._recycle(cruiser)
                 continue
-            if dist <= PURSUIT_INDICATOR_DIST:
+            if dist <= PURSUIT_INDICATOR_DIST and self.wanted.wanted_stars > 0:
                 pursuit_near = True
 
-            player_speed_u = math.hypot(pvx, pvy)
-            cop_cap = self._cop_max_speed(player_speed_u)
+            # Pending despawn / zero heat: coast without ramming.
+            if self.wanted.wanted_stars <= 0 or idx in self._pending_despawn:
+                cruiser.speed = max(SPEED_FLOOR, cruiser.speed - 4.0 * dt)
+                rad = math.radians(cruiser.heading)
+                cruiser.vx = math.cos(rad) * cruiser.speed
+                cruiser.vy = math.sin(rad) * cruiser.speed
+                cruiser.pos[0] += cruiser.vx * dt
+                cruiser.pos[1] += cruiser.vy * dt
+                self._separate_static(cruiser)
+                continue
+
+            cop_cap = self._cop_max_speed(
+                player_speed_u, dist=dist, on_expressway=on_expressway
+            )
+            aggression = self.wanted.tier.aggression
 
             backing_off = cruiser.attack_cooldown_timer > 0.0
-            # Whiskers matter most off-lane (close intercept) and while backing off.
             use_whiskers = (not backing_off and dist <= CLOSE_RANGE) or backing_off
             if backing_off:
-                # Hold ~1.4 u behind the player, no ram (still under 0.9× cap).
                 rad = math.radians(player._car_heading)
                 fx, fy = math.cos(rad), math.sin(rad)
                 tx = px - fx * FOLLOW_BACK
@@ -1128,7 +1682,6 @@ class PolicePursuitManager:
                     cruiser, tx, ty, dt, cop_cap, avoid_walls=use_whiskers
                 )
             elif dist > CLOSE_RANGE:
-                # Long-range road navigation.
                 if cruiser.target_node is None:
                     cruiser.target_node = self._pick_next_node(
                         cruiser, px, py, pvx, pvy
@@ -1140,21 +1693,33 @@ class PolicePursuitManager:
                         cruiser.target_node = self._pick_next_node(
                             cruiser, px, py, pvx, pvy
                         )
-                        # Avoid instantly re-picking the same node.
                         if cruiser.target_node == here:
                             nbrs = self.graph.neighbors(here)
                             if nbrs:
                                 cruiser.target_node = random.choice(nbrs)[0]
                 if cruiser.target_node is not None:
                     tn = self.graph.nodes[cruiser.target_node]
-                    # Long-range stays on graph edges — skip whisker probes.
-                    self._steer_toward(
-                        cruiser, tn.x, tn.y, dt, cop_cap, avoid_walls=False
-                    )
+                    # 4+ stars: diagonal shortcut — peel off graph toward player.
+                    if aggression >= 0.75 and dist < 12.0 and random.random() < 0.08:
+                        self._steer_toward(
+                            cruiser, px, py, dt, cop_cap, avoid_walls=True
+                        )
+                    else:
+                        self._steer_toward(
+                            cruiser, tn.x, tn.y, dt, cop_cap, avoid_walls=False
+                        )
             else:
-                # Close-range direct intercept / pit through alleys & yards.
+                # Close-range intercept; 4+ stars bias into a PIT angle.
+                tx, ty = px, py
+                if aggression >= 0.75:
+                    rad = math.radians(player._car_heading)
+                    fx, fy = math.cos(rad), math.sin(rad)
+                    # Aim at rear-quarter for a PIT / push.
+                    side = 1.0 if (idx % 2 == 0) else -1.0
+                    tx = px - fx * 0.55 + (-fy) * side * 0.35
+                    ty = py - fy * 0.55 + fx * side * 0.35
                 self._steer_toward(
-                    cruiser, px, py, dt, cop_cap, avoid_walls=True
+                    cruiser, tx, ty, dt, cop_cap, avoid_walls=True
                 )
 
             self._separate_static(cruiser)
@@ -1175,7 +1740,7 @@ class PolicePursuitManager:
         )
 
         # ---- 2) Dynamic player ↔ cop OBB collisions ----
-        for cruiser in self.cruisers:
+        for idx, cruiser in enumerate(self.cruisers):
             if not cruiser.active:
                 continue
             cop_obb = cruiser.obb()
@@ -1183,6 +1748,7 @@ class PolicePursuitManager:
                 player_obb, cop_obb, mass_a=1.0, mass_b=1.15
             )
             if hit is not None:
+                colliding = True
                 player._car_pos[0] = player_obb.x
                 player._car_pos[1] = player_obb.y
                 cruiser.pos[0] = cop_obb.x
@@ -1195,7 +1761,14 @@ class PolicePursuitManager:
                 cruiser.vx, cruiser.vy = cop_obb.vx, cop_obb.vy
                 cruiser.speed = math.hypot(cruiser.vx, cruiser.vy)
 
-                if cruiser.attack_cooldown_timer <= 0.0:
+                # Despawning / disengaged units still escalate heat on contact,
+                # but only active pursuers deal the −20 HP ram strike.
+                disengaged = (
+                    self.wanted.wanted_stars <= 0 or idx in self._pending_despawn
+                )
+                if disengaged:
+                    self.wanted.notify_police_collision()
+                elif cruiser.attack_cooldown_timer <= 0.0:
                     self._apply_damage(cruiser, hit)
 
         # ---- 3) Final static pass (no shoving into brick after a ram) ----
@@ -1215,13 +1788,32 @@ class PolicePursuitManager:
             cruiser._place()
 
         player._place()
-        self._set_pursuit_indicator(pursuit_near, player)
+
+        # Wanted state machine (evasion decay + survive escalations).
+        min_dist = self._min_cop_distance(player)
+        self.min_cop_distance = min_dist
+        on_road = True
+        if hasattr(player, "_on_road"):
+            on_road = bool(player._on_road())
+        self.wanted.update_wanted_system(
+            dt,
+            min_cop_dist=min_dist,
+            player_speed_u=player_speed_u,
+            on_road=on_road,
+            colliding=colliding,
+        )
+        self._refresh_wanted_hud()
+
+        self._set_pursuit_indicator(
+            pursuit_near and self.wanted.wanted_stars > 0, player
+        )
         if self._hitbox_debug:
             self._refresh_hitbox_debug(player)
         return task.cont
 
     # ----------------------------------------------------------- Combat FX
     def _apply_damage(self, cruiser: PoliceCruiser, hit: tuple[float, float, float]) -> None:
+        self.wanted.notify_police_collision()
         self.player_health = max(0, self.player_health - DAMAGE_PER_HIT)
         cruiser.attack_cooldown_timer = ATTACK_COOLDOWN
         self._shake_t = SHAKE_DURATION
@@ -1233,6 +1825,7 @@ class PolicePursuitManager:
         cy = cruiser.pos[1] - ny * CPD_HALF_L * 0.4
         self._spawn_sparks(cx, cy)
         self._refresh_health_hud(force=True)
+        self._refresh_wanted_hud(force=True)
         if self.player_health <= 0:
             self._trigger_game_over()
 
@@ -1306,6 +1899,7 @@ class PolicePursuitManager:
         if self.game_over:
             return
         self.game_over = True
+        self.wanted.freeze()
         player = getattr(self.app, "_player_car", None)
         if player is not None:
             player._car_speed = 0.0
@@ -1313,12 +1907,16 @@ class PolicePursuitManager:
         self.app._pursuit_game_over = True
         mins = int(self.survival_time // 60)
         secs = int(self.survival_time % 60)
+        stars = self.wanted.wanted_stars
+        self._go_title.setText(f"BUSTED AT {stars} STAR{'S' if stars != 1 else ''}")
         self._go_stats.setText(f"Survived {mins:02d}:{secs:02d}")
         self._game_over_root.show()
         self._pursuit_text.hide()
         self._pursuit_arrow_root.hide()
-        # Dim / hide scanner during GAME OVER.
+        # Dim / hide scanner during GAME OVER; keep final star meter visible.
         self._radar_root.hide()
+        self._wanted_root.show()
+        self._refresh_wanted_hud(force=True)
 
     def _on_restart_key(self) -> None:
         if not self.game_over:
@@ -1358,12 +1956,18 @@ class PolicePursuitManager:
             player._brake_hold_t = 0.0
             player._place()
 
-        self._seed_all()
+        self.wanted.reset()
+        self.spawn_min = STAR_TIERS[0].spawn_min
+        self.spawn_max = STAR_TIERS[0].spawn_max
+        self._deactivate_all_cruisers()
+        self._go_title.setText("BUSTED / WRECKED — GAME OVER")
         self._refresh_health_hud(force=True)
+        self._refresh_wanted_hud(force=True)
         # Spec: restart snaps scanner to DISTANT; 10 Hz tick re-evaluates next.
         self.min_cop_distance = float("inf")
         self._proximity_accum = 0.0
         self._apply_proximity_tier(_TIER_DISTANT, force=True)
         if getattr(self.app, "_car_mode", False):
             self._radar_root.show()
+            self._wanted_root.show()
             self.app._update_chase_camera()

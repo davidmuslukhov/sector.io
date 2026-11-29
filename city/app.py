@@ -875,8 +875,8 @@ class CityApp(ShowBase):
             )
             self.taskMgr.add(self._player_drive_task, "player-drive")
 
-            # CPD pursuit AI (4 interceptors); reuse the shared OBB world
-            # (already holds downtown / CTA statics from mesh build).
+            # CPD pursuit AI (8-cruiser pool, 1–5 star scaling); reuse the shared
+            # OBB world (already holds downtown / CTA statics from mesh build).
             world = getattr(self, "collision_world", None) or CollisionWorld2D(
                 cell=5.275
             )
@@ -898,7 +898,7 @@ class CityApp(ShowBase):
                 self,
                 arterials,
                 surface_z,
-                unit_count=4,
+                unit_count=8,
                 collision_world=world,
             )
 
