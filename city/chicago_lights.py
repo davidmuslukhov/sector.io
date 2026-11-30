@@ -94,7 +94,7 @@ ARTERIAL_SPACING = 4.5  # ~every ~1.7 half-blocks
 ARTERIAL_OFFSET = 0.32
 COLLECTOR_OFFSET = 0.22
 EXPRESSWAY_SPACING = 6.5
-MINOR_SPACING = BLOCK_100 * 2.5  # one pole every ~2.5 blocks
+MINOR_SPACING = BLOCK_100 * 3.0  # one pole every ~3 blocks (FPS)
 MINOR_OFFSET = 0.16
 
 # Heights / arms
@@ -118,7 +118,7 @@ COOL = (1.0, 0.82, 0.52, 1.0)  # warm white for Loop / expressways
 POLE_COLOR = (0.08, 0.12, 0.09, 1.0)  # dark hunter green / black
 BASE_COLOR = (0.42, 0.40, 0.36, 1.0)  # concrete footing
 UNLIT_BULB = (0.4, 0.4, 0.42, 1.0)
-POOL_ALPHA = 0.55
+POOL_ALPHA = 0.40
 
 
 def _deck_top(z_offset: float = 0.0) -> float:
@@ -129,7 +129,7 @@ LIGHTS_HIDE_DIST = 150.0
 LIGHTS_VIEW_FACTOR = 0.18
 LIGHTS_VIEW_MIN = 35.0
 LIGHTS_MAX_TILES = 4  # poles / bulbs
-LIGHTS_MAX_POOL_TILES = 2  # additive pools are the expensive draw
+LIGHTS_MAX_POOL_TILES = 1  # additive pools are the expensive draw
 WARMUP_SECONDS = 1.2
 
 _TEMPLATES: dict[str, NodePath] = {}

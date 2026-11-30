@@ -1,11 +1,17 @@
-"""Traffic-lane intersection graph for pursuit pathfinding (2× Chicago plate)."""
+"""Traffic-lane intersection graph for pursuit pathfinding + GPS A* (2× Chicago)."""
 
 from __future__ import annotations
 
+import heapq
 import math
 from dataclasses import dataclass, field
 
 from city.mesh import arterial_junctions
+
+# GPS traversal multipliers — prefer expressways / mile arterials over collectors.
+COST_EXPRESSWAY = 0.55
+COST_ARTERIAL = 0.80
+COST_COLLECTOR = 1.0
 
 
 @dataclass
@@ -21,6 +27,7 @@ class LaneEdge:
     b: int
     length: float
     expressway: bool = False
+    cost_mult: float = COST_COLLECTOR
 
 
 @dataclass
@@ -29,7 +36,10 @@ class TrafficLanesGraph:
 
     nodes: list[LaneNode] = field(default_factory=list)
     edges: list[LaneEdge] = field(default_factory=list)
+    # adj: neighbor_id, length, expressway (police-compatible 3-tuple)
     adj: dict[int, list[tuple[int, float, bool]]] = field(default_factory=dict)
+    # GPS edge weights keyed by frozenset({a, b}) → traversal cost (length * mult)
+    gps_cost: dict[frozenset[int], float] = field(default_factory=dict)
     _cell: float = 5.275
     _grid: dict[tuple[int, int], list[int]] = field(default_factory=dict)
 
@@ -84,9 +94,70 @@ class TrafficLanesGraph:
                 out.append(n.id)
         return out
 
+    def edge_gps_cost(self, a: int, b: int) -> float:
+        key = frozenset((a, b))
+        cached = self.gps_cost.get(key)
+        if cached is not None:
+            return cached
+        na, nb = self.nodes[a], self.nodes[b]
+        return math.hypot(nb.x - na.x, nb.y - na.y)
+
+    def astar(self, start: int, goal: int) -> list[int] | None:
+        """Weighted A* shortest path (node id list inclusive). None if unreachable."""
+        if start == goal:
+            return [start]
+        if start < 0 or goal < 0 or start >= len(self.nodes) or goal >= len(self.nodes):
+            return None
+
+        gx = self.nodes[goal].x
+        gy = self.nodes[goal].y
+
+        def h(nid: int) -> float:
+            n = self.nodes[nid]
+            # Admissible: straight-line at cheapest expressway rate.
+            return math.hypot(n.x - gx, n.y - gy) * COST_EXPRESSWAY
+
+        open_heap: list[tuple[float, int, float]] = []  # f, id, g
+        heapq.heappush(open_heap, (h(start), start, 0.0))
+        came: dict[int, int] = {}
+        g_score: dict[int, float] = {start: 0.0}
+        closed: set[int] = set()
+
+        while open_heap:
+            _f, current, g_cur = heapq.heappop(open_heap)
+            if current in closed:
+                continue
+            if current == goal:
+                path = [current]
+                while current in came:
+                    current = came[current]
+                    path.append(current)
+                path.reverse()
+                return path
+            closed.add(current)
+            for nbr, _length, _ex in self.adj.get(current, ()):
+                if nbr in closed:
+                    continue
+                tentative = g_cur + self.edge_gps_cost(current, nbr)
+                prev = g_score.get(nbr)
+                if prev is not None and tentative >= prev:
+                    continue
+                came[nbr] = current
+                g_score[nbr] = tentative
+                heapq.heappush(open_heap, (tentative + h(nbr), nbr, tentative))
+        return None
+
 
 def _quantize(x: float, y: float, step: float = 0.5) -> tuple[float, float]:
     return (round(x / step) * step, round(y / step) * step)
+
+
+def _layer_cost(layer: str) -> tuple[bool, float]:
+    if layer == "expressway":
+        return True, COST_EXPRESSWAY
+    if layer == "arterial":
+        return False, COST_ARTERIAL
+    return False, COST_COLLECTOR
 
 
 def build_traffic_lanes_graph(
@@ -142,33 +213,45 @@ def build_traffic_lanes_graph(
 
     linked: set[tuple[int, int]] = set()
 
-    def link(a: int, b: int, *, expressway: bool) -> None:
+    def link(a: int, b: int, *, expressway: bool, cost_mult: float) -> None:
         if a == b:
             return
         edge = (a, b) if a < b else (b, a)
         if edge in linked:
+            # Prefer cheaper GPS weight if the same geometric edge reappears.
+            key = frozenset((a, b))
+            na, nb = graph.nodes[a], graph.nodes[b]
+            length = math.hypot(nb.x - na.x, nb.y - na.y)
+            new_cost = length * cost_mult
+            old = graph.gps_cost.get(key)
+            if old is None or new_cost < old:
+                graph.gps_cost[key] = new_cost
             return
         linked.add(edge)
         na, nb = graph.nodes[a], graph.nodes[b]
         length = math.hypot(nb.x - na.x, nb.y - na.y)
         if length < 0.05:
             return
-        graph.edges.append(LaneEdge(a, b, length, expressway=expressway))
+        graph.edges.append(
+            LaneEdge(a, b, length, expressway=expressway, cost_mult=cost_mult)
+        )
         graph.adj.setdefault(a, []).append((b, length, expressway))
         graph.adj.setdefault(b, []).append((a, length, expressway))
+        graph.gps_cost[frozenset((a, b))] = length * cost_mult
 
     for route in routes:
         pts = list(route.get("points") or ())
         if len(pts) < 2:
             continue
-        expressway = str(route.get("layer", "")) == "expressway"
+        layer = str(route.get("layer", "arterial"))
+        expressway, cost_mult = _layer_cost(layer)
         snapped: list[int] = []
         for px, py in pts:
             nid = snap_node(float(px), float(py))
             if not snapped or snapped[-1] != nid:
                 snapped.append(nid)
         for i in range(len(snapped) - 1):
-            link(snapped[i], snapped[i + 1], expressway=expressway)
+            link(snapped[i], snapped[i + 1], expressway=expressway, cost_mult=cost_mult)
 
     # Spatial hash for nearest queries.
     cell = graph._cell

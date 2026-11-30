@@ -104,14 +104,14 @@ CLEAR_MINOR = 0.25
 
 SECTOR_SIZE = UNITS_PER_MILE  # 1×1 mile sectors
 HOUSING_HIDE_DIST = 180.0
-HOUSING_VIEW_FACTOR = 0.22
+HOUSING_VIEW_FACTOR = 0.18
 HOUSING_VIEW_MIN = 40.0
-HOUSING_MAX_TILES = 4  # each sector is heavy after bake — keep the cap tight
-DETAIL_LOD_FAR = 100.0  # garages / driveways / dormers drop past this
+HOUSING_MAX_TILES = 3  # each sector is heavy after bake — keep the cap tight
+DETAIL_LOD_FAR = 75.0  # garages / driveways / dormers drop past this
 # Stream budget — never bake a full mile-sector on one frame (that stuttered ~1s).
 STREAM_BUDGET_S = 0.004  # soft fill budget; flatten always yields the frame
 STREAM_PREFETCH = SECTOR_SIZE * 1.85  # start baking before the sector is in view
-STREAM_FLATTEN_EVERY = 20  # small chunks so each flatten stays ~<12 ms
+STREAM_FLATTEN_EVERY = 12  # smaller chunks so each flatten stays short
 
 # Startup builds the dense inner box; suburban mile-sectors stream on approach.
 HOUSING_BUILD_X0 = ZONE1_X0

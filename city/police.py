@@ -1352,7 +1352,7 @@ class PolicePursuitManager:
                 ox + hx * WHISKER_LEN,
                 oy + hy * WHISKER_LEN,
                 categories=_WHISKER_CATEGORIES,
-                samples=3,
+                samples=2,
             )
             return hit is not None
 
@@ -1570,6 +1570,10 @@ class PolicePursuitManager:
         if player is None:
             return task.cont
 
+        # Pause map (M) freezes pursuit + traffic simulation.
+        if getattr(self.app, "_sim_paused", False) and not self.game_over:
+            return task.cont
+
         # Pursuit loop is a drive-mode game feature.
         if not getattr(self.app, "_car_mode", False) and not self.game_over:
             if self._hitbox_debug:
@@ -1672,14 +1676,15 @@ class PolicePursuitManager:
             aggression = self.wanted.tier.aggression
 
             backing_off = cruiser.attack_cooldown_timer > 0.0
-            use_whiskers = (not backing_off and dist <= CLOSE_RANGE) or backing_off
+            # Whiskers only near the player — graph cruise skips the 3-probe.
+            close_whiskers = dist < CLOSE_RANGE * 2.0
             if backing_off:
                 rad = math.radians(player._car_heading)
                 fx, fy = math.cos(rad), math.sin(rad)
                 tx = px - fx * FOLLOW_BACK
                 ty = py - fy * FOLLOW_BACK
                 self._steer_toward(
-                    cruiser, tx, ty, dt, cop_cap, avoid_walls=use_whiskers
+                    cruiser, tx, ty, dt, cop_cap, avoid_walls=close_whiskers
                 )
             elif dist > CLOSE_RANGE:
                 if cruiser.target_node is None:
@@ -1702,7 +1707,12 @@ class PolicePursuitManager:
                     # 4+ stars: diagonal shortcut — peel off graph toward player.
                     if aggression >= 0.75 and dist < 12.0 and random.random() < 0.08:
                         self._steer_toward(
-                            cruiser, px, py, dt, cop_cap, avoid_walls=True
+                            cruiser,
+                            px,
+                            py,
+                            dt,
+                            cop_cap,
+                            avoid_walls=close_whiskers,
                         )
                     else:
                         self._steer_toward(

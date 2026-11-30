@@ -72,7 +72,7 @@ STATION_STOP_R2 = 0.55 * 0.55
 CTA_HIDE_DIST = 380.0
 CTA_VIEW_FACTOR = 0.40
 CTA_VIEW_MIN = 70.0
-CTA_MAX_TILES = 14
+CTA_MAX_TILES = 8
 # Hide / skip placing train meshes beyond this look-at radius (sim still ticks).
 CTA_TRAIN_HIDE_DIST = 110.0
 

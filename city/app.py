@@ -33,6 +33,7 @@ from city.chicago_cta import (
 from city.collision2d import CollisionWorld2D, OBB2D, set_active_world
 from city.daycycle import SUNRISE_SECONDS, DayNightCycle
 from city.downtown_highrises import build_downtown_highrises
+from city.minimap import MinimapSystem
 from city.police import PolicePursuitManager
 from city.districts import (
     CITY_CENTRE_BLOCKS,
@@ -752,9 +753,12 @@ class CityApp(ShowBase):
         self._cta_tiles = built["tiles"]
         self._cta_controller = built["controller"]
         self._cta_tiles_hidden = False
-        self.taskMgr.add(
-            self._cta_controller.update_cta_trains, "update_cta_trains"
-        )
+        self.taskMgr.add(self._cta_trains_task, "update_cta_trains")
+
+    def _cta_trains_task(self, task):
+        if getattr(self, "_sim_paused", False):
+            return task.cont
+        return self._cta_controller.update_cta_trains(task)
 
     def _build_chicago_airports(self) -> None:
         """Midway + O'Hare turf, runways, taxiways, and terminal massing."""
@@ -901,6 +905,10 @@ class CityApp(ShowBase):
                 unit_count=8,
                 collision_world=world,
             )
+            self._minimap = MinimapSystem(self, arterials)
+        else:
+            self._minimap = None
+        self._sim_paused = False
 
     def _setup_camera(self, plan, road_z: float) -> None:
         del plan
@@ -1094,8 +1102,9 @@ class CityApp(ShowBase):
         if not hasattr(self, "_hud_clock"):
             return
         if self._car_mode:
+            # Sit above the bottom-left circular minimap bezel.
             self._hud_clock.reparentTo(self.a2dBottomLeft)
-            self._hud_clock.setPos(0.05, 0.1)
+            self._hud_clock.setPos(0.05, 0.48)
             self._hud_clock.setAlign(TextNode.ALeft)
         else:
             self._hud_clock.reparentTo(self.a2dTopCenter)
@@ -1305,6 +1314,9 @@ class CityApp(ShowBase):
         police = getattr(self, "_police", None)
         if police is not None:
             police.show_tactical_hud()
+        minimap = getattr(self, "_minimap", None)
+        if minimap is not None:
+            minimap.show_hud()
         self._layout_clock_hud()
         self._refresh_car_hud(force=True)
         self._update_chase_camera()
@@ -1326,6 +1338,9 @@ class CityApp(ShowBase):
         police = getattr(self, "_police", None)
         if police is not None and not getattr(self, "_pursuit_game_over", False):
             police.hide_tactical_hud()
+        minimap = getattr(self, "_minimap", None)
+        if minimap is not None:
+            minimap.hide_hud()
         self._layout_clock_hud()
         self.look_at = list(self._map_look_at)
         self.distance = self._map_distance
@@ -1592,6 +1607,10 @@ class CityApp(ShowBase):
             self._player_car._car_speed = 0.0
             self._player_car._place()
             return task.cont
+        if getattr(self, "_sim_paused", False):
+            self._player_car._car_speed = 0.0
+            self._player_car._place()
+            return task.cont
         mw = self.mouseWatcherNode
         self._player_car.update(
             self.clock.getDt(),
@@ -1714,8 +1733,9 @@ class CityApp(ShowBase):
                     d2 = dx * dx + dy * dy
                     ranked.append((d2, node))
                 ranked.sort(key=lambda item: item[0])
+                cta_cap = 5 if self._car_mode else CTA_MAX_TILES
                 for i, (d2, node) in enumerate(ranked):
-                    near = d2 <= r2 and i < CTA_MAX_TILES
+                    near = d2 <= r2 and i < cta_cap
                     if near and node.isHidden():
                         node.show()
                     elif not near and not node.isHidden():
@@ -2044,7 +2064,10 @@ class CityApp(ShowBase):
             label.hide()
 
     def _select_chicago(self) -> None:
-        """C: outline City of Chicago plate (disabled in car mode)."""
+        """C: clear GPS on pause map; else outline Chicago plate (map mode)."""
+        minimap = getattr(self, "_minimap", None)
+        if minimap is not None and minimap.clear_waypoint_key():
+            return
         if self._car_mode:
             return
         self._select_district("chicago")
@@ -2089,6 +2112,9 @@ class CityApp(ShowBase):
 
     def _start_drag(self) -> None:
         if not self.mouseWatcherNode.hasMouse():
+            return
+        minimap = getattr(self, "_minimap", None)
+        if minimap is not None and minimap.try_pause_map_click():
             return
         self.dragging = True
         self._drag_moved = False

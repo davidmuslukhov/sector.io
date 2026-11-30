@@ -3482,7 +3482,7 @@ class PlayerCar:
     _OBB_HALF_W = PLAYER_HALF_W
     # Motion substep length; raised step budget covers high speed at low FPS.
     _STEP_LEN = 0.50 * _CAR_WORLD_SCALE
-    _MAX_SUBSTEPS = 12
+    _MAX_SUBSTEPS = 8
     # Match CityApp._street_at shoulder so HUD "Off road" agrees with this.
     _ROAD_SHOULDER = ROAD_SHOULDER
 
@@ -3783,11 +3783,8 @@ class PlayerCar:
             if abs(speed) < 0.08:
                 speed = 0.0
 
-        # Leaving pavement at speed: only re-query when we started on-road.
-        if on_road and not self._on_road():
-            fwd = limit_ms * self._OFF_ROAD_SPEED
-            rev = self._MAX_REVERSE * self._OFF_ROAD_SPEED
-            speed = max(-rev, min(fwd, speed))
+        # Off-road clamp uses the start-of-frame pavement query (one spatial
+        # lookup per update). Next tick picks up a mid-frame leave.
 
         self._car_speed = speed
         self._place()
