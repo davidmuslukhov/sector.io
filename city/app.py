@@ -2114,7 +2114,7 @@ class CityApp(ShowBase):
         if not self.mouseWatcherNode.hasMouse():
             return
         minimap = getattr(self, "_minimap", None)
-        if minimap is not None and minimap.try_pause_map_click():
+        if minimap is not None and minimap.try_map_click():
             return
         self.dragging = True
         self._drag_moved = False

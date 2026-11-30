@@ -19,11 +19,13 @@ from panda3d.core import (
     GeomVertexData,
     GeomVertexFormat,
     GeomVertexWriter,
+    KeyboardButton,
     NodePath,
     OrthographicLens,
     TextNode,
     TransparencyAttrib,
     Vec4,
+    WindowProperties,
 )
 
 from city.geo import (
@@ -33,6 +35,7 @@ from city.geo import (
     JACKSON_PARK_VOID,
     LINCOLN_PARK_VOID,
     PARK_VOIDS,
+    UNITS_PER_MILE,
     WASHINGTON_PARK_VOID,
 )
 from city.materials import rgba_material
@@ -53,8 +56,10 @@ PAUSE_MAP_RES = 768
 
 # aspect2d placement (bottom-left circular radar)
 MINIMAP_POS = (-1.14, 0.0, -0.74)
+TURN_BANNER_POS = (-1.14, 0.0, -0.49)
 MINIMAP_HALF = 0.21
 BEZEL_PAD = 0.018
+WAYPOINT_RADIUS = 0.016
 
 LENS_NEAR = 2.0
 LENS_FAR = 200.0
@@ -71,20 +76,34 @@ ROAD_MAJOR = (0.58, 0.61, 0.66, 1.0)
 ROAD_MINOR = (0.26, 0.28, 0.32, 1.0)
 PARK_GREEN = (0.18, 0.42, 0.28, 1.0)
 RUNWAY_DARK = (0.16, 0.17, 0.19, 1.0)
-GPS_RGBA = (0.85, 0.20, 0.95, 0.95)
-WAYPOINT_RGBA = (0.88, 0.22, 0.95, 1.0)
+# High-contrast Google-Maps-style gold ribbon (reads on grey roads + green parks).
+GPS_CORE_RGBA = (1.0, 0.95, 0.25, 1.0)
+GPS_MID_RGBA = (1.0, 0.55, 0.08, 1.0)
+GPS_OUTLINE_RGBA = (0.02, 0.02, 0.05, 1.0)
+GPS_RGBA = GPS_CORE_RGBA
+WAYPOINT_RGBA = (1.0, 0.82, 0.12, 1.0)
 BEZEL_RGBA = (0.05, 0.07, 0.10, 0.92)
 BORDER_RGBA = (0.72, 0.74, 0.78, 0.95)
+TURN_FG = (0.92, 0.94, 0.98, 1.0)
+TURN_NEAR_FG = (1.0, 0.86, 0.18, 1.0)
 
 POLICE_BLIP_R = 0.012
 POLICE_RANGE = 85.0  # ~2 miles
 POLICE_FLASH_HZ = 4.0  # 0.25 s cycle
 
-GPS_WIDTH = 0.24
-GPS_Z = 0.045
-OFF_ROUTE_DIST = 4.0
+GPS_CORE_WIDTH = 0.55
+GPS_MID_WIDTH = 0.95
+GPS_OUTLINE_WIDTH = 1.35
+# Above radar asphalt/roads (z≈0.03). Keep depth-test ON so later road
+# draws cannot paint over a depth-write-disabled ribbon.
+GPS_Z = 2.5
+OFF_ROUTE_DIST = 3.5
 ARRIVE_DIST = 2.5
-RECALC_THROTTLE = 0.5
+ARRIVE_FLASH = 2.5
+RECALC_THROTTLE = 0.5  # max 2× / s
+TURN_HIGHLIGHT_DIST = 4.0
+FEET_THRESHOLD_MI = 0.15  # show feet under this
+SNAP_MAX_DIST = 120.0
 
 # Pause-map world extents (spec)
 PAUSE_X0, PAUSE_X1 = -760.0, 20.0
@@ -230,6 +249,281 @@ def _make_cross(size: float = 0.018, thick: float = 0.004) -> NodePath:
     return root
 
 
+def _make_target_ring(radius: float = WAYPOINT_RADIUS) -> NodePath:
+    """Pulsing circular destination marker (aspect2d XZ)."""
+    root = NodePath("waypoint-target")
+    outer = root.attachNewNode(
+        _make_ring(radius * 0.55, radius, segments=32, name="wp-ring")
+    )
+    outer.setColor(*WAYPOINT_RGBA)
+    outer.setTransparency(TransparencyAttrib.MAlpha)
+    cm = CardMaker("wp-dot")
+    r = radius * 0.28
+    cm.setFrame(-r, r, -r, r)
+    dot = root.attachNewNode(cm.generate())
+    dot.setColor(*WAYPOINT_RGBA)
+    dot.setTransparency(TransparencyAttrib.MAlpha)
+    return root
+
+
+def _signed_delta_deg(ax: float, ay: float, bx: float, by: float) -> float:
+    """Signed heading change from vector A → vector B (−180..180, + = left)."""
+    a_ang = math.atan2(ay, ax)
+    b_ang = math.atan2(by, bx)
+    d = math.degrees(b_ang - a_ang)
+    while d > 180.0:
+        d -= 360.0
+    while d < -180.0:
+        d += 360.0
+    return d
+
+
+def _format_dist(units: float) -> str:
+    miles = units / UNITS_PER_MILE
+    if miles < FEET_THRESHOLD_MI:
+        feet = max(10, int(round(miles * 5280.0 / 10.0) * 10))
+        return f"IN {feet} FT"
+    if miles < 10.0:
+        return f"IN {miles:.1f} MI"
+    return f"IN {miles:.0f} MI"
+
+
+def _format_trip(units: float) -> str:
+    miles = units / UNITS_PER_MILE
+    if miles < FEET_THRESHOLD_MI:
+        feet = max(10, int(round(miles * 5280.0 / 10.0) * 10))
+        return f"{feet} FT"
+    if miles < 10.0:
+        return f"{miles:.1f} MI"
+    return f"{miles:.0f} MI"
+
+
+class GPSNavigationController:
+    """A* route state, live trim / reroute, and turn-by-turn readout."""
+
+    def __init__(self, graph: TrafficLanesGraph | None) -> None:
+        self.graph = graph
+        self.waypoint: tuple[float, float] | None = None
+        self.route_nodes: list[int] = []
+        self.route_pts: list[tuple[float, float]] = []
+        self.recalc_cd = 0.0
+
+    def clear(self) -> None:
+        self.waypoint = None
+        self.route_nodes = []
+        self.route_pts = []
+
+    def set_destination(self, x: float, y: float) -> bool:
+        graph = self.graph
+        if graph is None:
+            return False
+        # Snap the pin onto the nearest road centerline (Google Maps style).
+        snap = graph.nearest_road_point(x, y, max_dist=SNAP_MAX_DIST)
+        if snap is None:
+            nid = graph.nearest_node(x, y, max_dist=SNAP_MAX_DIST)
+            if nid is None:
+                return False
+            node = graph.nodes[nid]
+            self.waypoint = (node.x, node.y)
+        else:
+            self.waypoint = (snap.x, snap.y)
+        self.route_nodes = []
+        self.route_pts = []
+        return True
+
+    def compute_route(
+        self, px: float, py: float, heading: float
+    ) -> list[tuple[float, float]]:
+        """A* along road centerlines → ribbon polyline (no cross-block beelines)."""
+        if self.waypoint is None:
+            return []
+        graph = self.graph
+        wx, wy = self.waypoint
+        if graph is None:
+            self.route_nodes = []
+            self.route_pts = []
+            return []
+        poly = graph.route_polyline(
+            px, py, wx, wy, heading_deg=heading, max_snap=SNAP_MAX_DIST
+        )
+        if not poly:
+            self.route_nodes = []
+            self.route_pts = []
+            return []
+        self.route_pts = list(poly)
+        # Approximate node list from snapped polyline endpoints for trim logic.
+        self.route_nodes = []
+        for qx, qy in poly:
+            nid = graph.nearest_node(qx, qy, max_dist=2.5)
+            if nid is not None and (not self.route_nodes or self.route_nodes[-1] != nid):
+                self.route_nodes.append(nid)
+        return list(poly)
+
+    def trim(self, px: float, py: float) -> list[tuple[float, float]]:
+        """Advance along the road polyline; keep the ribbon glued to centerlines."""
+        if len(self.route_pts) < 2:
+            return list(self.route_pts)
+        while len(self.route_pts) >= 2:
+            ax, ay = self.route_pts[0]
+            bx, by = self.route_pts[1]
+            abx, aby = bx - ax, by - ay
+            apx, apy = px - ax, py - ay
+            ab2 = abx * abx + aby * aby
+            if ab2 < 1e-8:
+                self.route_pts.pop(0)
+                if self.route_nodes:
+                    self.route_nodes.pop(0)
+                continue
+            t = (apx * abx + apy * aby) / ab2
+            # Lateral distance to the infinite line / clamped segment.
+            t_clamp = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+            qx = ax + abx * t_clamp
+            qy = ay + aby * t_clamp
+            lateral = math.hypot(px - qx, py - qy)
+            # Only consume a waypoint when the car has actually driven past it
+            # near the road — never eat the whole route from a far projection.
+            if t < 0.85 or lateral > OFF_ROUTE_DIST * 1.25:
+                return [(qx, qy)] + self.route_pts[1:]
+            self.route_pts.pop(0)
+            if self.route_nodes:
+                self.route_nodes.pop(0)
+        return list(self.route_pts)
+
+    def dist_to_route(self, px: float, py: float) -> float:
+        best = 1e9
+        pts = self.route_pts
+        if len(pts) < 2:
+            if pts:
+                return math.hypot(pts[0][0] - px, pts[0][1] - py)
+            return best
+        for i in range(len(pts) - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            abx, aby = bx - ax, by - ay
+            ab2 = abx * abx + aby * aby or 1.0
+            t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab2))
+            qx, qy = ax + abx * t, ay + aby * t
+            d = math.hypot(px - qx, py - qy)
+            if d < best:
+                best = d
+        return best
+
+    def remaining_trip(self, px: float, py: float) -> float:
+        pts = self.route_pts
+        if not pts:
+            if self.waypoint:
+                return math.hypot(self.waypoint[0] - px, self.waypoint[1] - py)
+            return 0.0
+        total = math.hypot(pts[0][0] - px, pts[0][1] - py)
+        for i in range(len(pts) - 1):
+            total += math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        return total
+
+    def next_turn(
+        self, px: float, py: float, heading: float
+    ) -> tuple[str, str, float, float, float] | None:
+        """Return (icon, verb, dist_units, turn_x, turn_y) for the banner.
+
+        Upcoming turns are detected from consecutive *route* segment bearings
+        only. Car heading is used solely to detect a true reverse-onto-route
+        case (facing opposite the active path), not by comparing the player to
+        a stale route_pts[0] behind the bumper (that always looked like 180°).
+        """
+        pts = self.route_pts
+        if len(pts) < 2:
+            return None
+
+        # Collapse micro-segments so dense stitch nodes don't create false turns.
+        simplified: list[tuple[float, float]] = [pts[0]]
+        for p in pts[1:]:
+            if math.hypot(p[0] - simplified[-1][0], p[1] - simplified[-1][1]) >= 1.0:
+                simplified.append(p)
+        if simplified[-1] != pts[-1]:
+            simplified.append(pts[-1])
+        if len(simplified) < 2:
+            return None
+
+        hx = math.cos(math.radians(heading))
+        hy = math.sin(math.radians(heading))
+
+        # Forward direction of the route at the car's nearest point (not the
+        # possibly-stale polyline head behind the bumper).
+        best_lat = 1e9
+        best_fwd = (simplified[1][0] - simplified[0][0], simplified[1][1] - simplified[0][1])
+        best_along = 0.0
+        for i in range(len(simplified) - 1):
+            ax0, ay0 = simplified[i]
+            bx0, by0 = simplified[i + 1]
+            abx, aby = bx0 - ax0, by0 - ay0
+            ab2 = abx * abx + aby * aby
+            if ab2 < 1e-8:
+                continue
+            t = ((px - ax0) * abx + (py - ay0) * aby) / ab2
+            t_cl = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+            qx, qy = ax0 + abx * t_cl, ay0 + aby * t_cl
+            lat = math.hypot(px - qx, py - qy)
+            if lat < best_lat:
+                best_lat = lat
+                best_fwd = (abx, aby)
+                # Distance along simplified route to this projection.
+                best_along = 0.0
+                for j in range(i):
+                    best_along += math.hypot(
+                        simplified[j + 1][0] - simplified[j][0],
+                        simplified[j + 1][1] - simplified[j][1],
+                    )
+                best_along += math.hypot(qx - ax0, qy - ay0)
+
+        fwd_len = math.hypot(best_fwd[0], best_fwd[1]) or 1.0
+        align = (hx * best_fwd[0] + hy * best_fwd[1]) / fwd_len
+        # Only call a U-turn when the car is on/near the ribbon and facing
+        # clearly opposite the route direction.
+        if align < -0.55 and best_lat <= OFF_ROUTE_DIST * 1.5:
+            return "↶", "MAKE U-TURN", best_along, simplified[0][0], simplified[0][1]
+
+        # Scan path corners: compare consecutive route segment bearings.
+        icon = "↑"
+        verb = "CONTINUE STRAIGHT"
+        corner_i = len(simplified) - 1
+        for i in range(1, len(simplified) - 1):
+            ax = simplified[i][0] - simplified[i - 1][0]
+            ay = simplified[i][1] - simplified[i - 1][1]
+            bx = simplified[i + 1][0] - simplified[i][0]
+            by = simplified[i + 1][1] - simplified[i][1]
+            if math.hypot(ax, ay) < 1e-6 or math.hypot(bx, by) < 1e-6:
+                continue
+            delta = _signed_delta_deg(ax, ay, bx, by)
+            ad = abs(delta)
+            if ad < 25.0:
+                continue
+            if 25.0 <= delta <= 135.0:
+                icon, verb = "←", "TURN LEFT"
+            elif -135.0 <= delta <= -25.0:
+                icon, verb = "→", "TURN RIGHT"
+            else:
+                icon, verb = "↶", "MAKE U-TURN"
+            corner_i = i
+            break
+        else:
+            icon, verb = "↑", "ARRIVE"
+
+        corner = simplified[corner_i]
+        # Distance along the full route polyline to the corner vertex.
+        dist = math.hypot(pts[0][0] - px, pts[0][1] - py)
+        reached = math.hypot(pts[0][0] - corner[0], pts[0][1] - corner[1]) <= 1.25
+        if not reached:
+            for i in range(len(pts) - 1):
+                dist += math.hypot(
+                    pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+                )
+                if math.hypot(pts[i + 1][0] - corner[0], pts[i + 1][1] - corner[1]) <= 1.25:
+                    reached = True
+                    break
+        if not reached:
+            dist = math.hypot(corner[0] - px, corner[1] - py)
+        return icon, verb, dist, corner[0], corner[1]
+
+
 class MinimapSystem:
     """Rotating circular minimap + M-key pause map + A* GPS ribbon."""
 
@@ -238,12 +532,11 @@ class MinimapSystem:
         self.arterials = arterials
         self.paused = False
         self._lens_width = LENS_ZOOM_IN
-        self._waypoint: tuple[float, float] | None = None
-        self._route_nodes: list[int] = []
-        self._route_pts: list[tuple[float, float]] = []
-        self._recalc_cd = 0.0
+        self._cursor_mode = False
         self._arrive_flash_t = 0.0
         self._police_flash_t = 0.0
+        self._pulse_t = 0.0
+        self._turn_banner_text = ""
 
         self.graph: TrafficLanesGraph | None = getattr(
             app, "_traffic_lanes_graph", None
@@ -251,6 +544,7 @@ class MinimapSystem:
         police = getattr(app, "_police", None)
         if self.graph is None and police is not None:
             self.graph = getattr(police, "graph", None)
+        self.gps = GPSNavigationController(self.graph)
 
         # Main cam defaults to ~all bits; clear MAP_BIT so radar geometry
         # (show-only on bit 2) never composites into the 3D view.
@@ -262,12 +556,14 @@ class MinimapSystem:
         self._setup_pause_rtt()
         self._setup_minimap_hud()
         self._setup_pause_hud()
+        self._setup_turn_banner()
         self._bind_keys()
         app.taskMgr.add(self._update_task, "minimap-update", sort=45)
 
         # Show radar only in car mode (Enter).
         self._hud_root.hide()
         self._pause_root.hide()
+        self._turn_banner_root.hide()
 
     # ------------------------------------------------------------------ scene
     def _mask_map_only(self, np: NodePath) -> None:
@@ -520,7 +816,7 @@ class MinimapSystem:
             blip.hide()
             self._police_blips.append(blip)
 
-        self._wp_blip = _make_cross()
+        self._wp_blip = _make_target_ring(WAYPOINT_RADIUS)
         self._wp_blip.reparentTo(self._hud_root)
         self._wp_blip.setBin("fixed", 59)
         self._wp_blip.hide()
@@ -535,7 +831,7 @@ class MinimapSystem:
         self._wp_pointer.hide()
 
         self._arrive_text = OnscreenText(
-            text="GPS DESTINATION REACHED",
+            text="ARRIVED AT DESTINATION",
             parent=a2d,
             pos=(0.0, 0.35),
             scale=0.055,
@@ -546,6 +842,67 @@ class MinimapSystem:
         )
         self._arrive_text.setBin("fixed", 70)
         self._arrive_text.hide()
+
+    def _setup_turn_banner(self) -> None:
+        a2d = self.app.aspect2d
+        self._turn_banner_root = a2d.attachNewNode("gps-turn-banner")
+        self._turn_banner_root.setPos(*TURN_BANNER_POS)
+        self._turn_banner_root.setBin("fixed", 62)
+
+        cm = CardMaker("turn-banner-bg")
+        cm.setFrame(-0.28, 0.28, -0.055, 0.055)
+        bg = self._turn_banner_root.attachNewNode(cm.generate())
+        bg.setColor(0.04, 0.05, 0.08, 0.82)
+        bg.setTransparency(TransparencyAttrib.MAlpha)
+        bg.setBin("fixed", 62)
+
+        self._turn_icon = OnscreenText(
+            text="↑",
+            parent=self._turn_banner_root,
+            pos=(-0.22, -0.018),
+            scale=0.055,
+            fg=TURN_FG,
+            shadow=(0.0, 0.0, 0.0, 0.85),
+            align=TextNode.ACenter,
+            mayChange=True,
+        )
+        self._turn_icon.setBin("fixed", 63)
+
+        self._turn_main = OnscreenText(
+            text="",
+            parent=self._turn_banner_root,
+            pos=(-0.14, 0.008),
+            scale=0.032,
+            fg=TURN_FG,
+            shadow=(0.0, 0.0, 0.0, 0.85),
+            align=TextNode.ALeft,
+            mayChange=True,
+        )
+        self._turn_main.setBin("fixed", 63)
+
+        self._turn_street = OnscreenText(
+            text="",
+            parent=self._turn_banner_root,
+            pos=(-0.14, -0.028),
+            scale=0.026,
+            fg=(0.75, 0.80, 0.88, 1),
+            shadow=(0.0, 0.0, 0.0, 0.8),
+            align=TextNode.ALeft,
+            mayChange=True,
+        )
+        self._turn_street.setBin("fixed", 63)
+
+        self._turn_trip = OnscreenText(
+            text="",
+            parent=self._turn_banner_root,
+            pos=(0.26, -0.008),
+            scale=0.024,
+            fg=(0.70, 0.86, 1.0, 1),
+            shadow=(0.0, 0.0, 0.0, 0.8),
+            align=TextNode.ARight,
+            mayChange=True,
+        )
+        self._turn_trip.setBin("fixed", 63)
 
     def _setup_pause_hud(self) -> None:
         a2d = self.app.aspect2d
@@ -608,7 +965,7 @@ class MinimapSystem:
             text="LMB set GPS  |  RMB / C clear  |  M close",
             parent=self._pause_root,
             pos=(0.0, -half_h - 0.06),
-            scale=0.038,
+            scale=0.034,
             fg=(0.85, 0.88, 0.92, 1),
             shadow=(0.0, 0.0, 0.0, 0.8),
             align=TextNode.ACenter,
@@ -651,17 +1008,37 @@ class MinimapSystem:
     def _bind_keys(self) -> None:
         self.app.accept("m", self.toggle_pause_map)
         self.app.accept("M", self.toggle_pause_map)
-        # C / RMB clear only while pause map is open (handled in handlers).
+        self.app.accept("tab", self.toggle_cursor_mode)
         self.app.accept("mouse3", self._on_right_click)
-        # Pause-map LMB is handled inside app._start_drag via try_pause_map_click.
+        # LMB on pause map / Alt-minimap handled via app._start_drag → try_map_click.
 
     def show_hud(self) -> None:
         self._hud_root.show()
 
     def hide_hud(self) -> None:
         self._hud_root.hide()
+        self._turn_banner_root.hide()
+        if self._cursor_mode:
+            self._cursor_mode = False
+            props = WindowProperties()
+            props.setCursorHidden(False)
+            self.app.win.requestProperties(props)
         if self.paused:
             self.toggle_pause_map()
+
+    def toggle_cursor_mode(self) -> None:
+        """Tab: free cursor for quick-click GPS on the corner minimap."""
+        if not getattr(self.app, "_car_mode", False):
+            return
+        if self.paused:
+            return
+        self._cursor_mode = not self._cursor_mode
+        props = WindowProperties()
+        props.setCursorHidden(not self._cursor_mode)
+        self.app.win.requestProperties(props)
+
+    def _alt_held(self) -> bool:
+        return bool(self.app.mouseWatcherNode.isButtonDown(KeyboardButton.alt()))
 
     def toggle_pause_map(self) -> None:
         if not getattr(self.app, "_car_mode", False) and not self.paused:
@@ -676,6 +1053,15 @@ class MinimapSystem:
         else:
             self._pause_buf.setActive(False)
             self._pause_root.hide()
+
+    def try_map_click(self) -> bool:
+        """LMB: pause-map GPS, or corner-minimap GPS (direct / Alt / Tab)."""
+        if self.paused:
+            return self.try_pause_map_click()
+        # Prefer a hit on the radar disc so a plain LMB sets the waypoint.
+        if self.try_minimap_click():
+            return True
+        return False
 
     def try_pause_map_click(self) -> bool:
         """LMB on pause map → set GPS. Returns True if the click was consumed."""
@@ -692,132 +1078,164 @@ class MinimapSystem:
         self.set_waypoint(hit[0], hit[1])
         return True
 
+    def try_minimap_click(self) -> bool:
+        """Alt/Tab + LMB inside corner minimap disc → set GPS destination."""
+        if self._hud_root.isHidden():
+            return False
+        if not getattr(self.app, "_car_mode", False):
+            return False
+        if not self.app.mouseWatcherNode.hasMouse():
+            return False
+        player = getattr(self.app, "_player_car", None)
+        if player is None:
+            return False
+        mx = self.app.mouseWatcherNode.getMouseX()
+        my = self.app.mouseWatcherNode.getMouseY()
+        pt = self.app.aspect2d.getRelativePoint(self.app.render2d, (mx, 0, my))
+        lx = pt[0] - MINIMAP_POS[0]
+        lz = pt[2] - MINIMAP_POS[2]
+        if lx * lx + lz * lz > MINIMAP_HALF * MINIMAP_HALF:
+            return False
+        wx, wy = self._minimap_to_world(
+            player._car_pos[0],
+            player._car_pos[1],
+            float(player._car_heading),
+            lx,
+            lz,
+        )
+        self.set_waypoint(wx, wy)
+        return True
+
+    def _minimap_to_world(
+        self,
+        px: float,
+        py: float,
+        heading: float,
+        bx: float,
+        bz: float,
+    ) -> tuple[float, float]:
+        """Inverse of _world_to_minimap: disc-local → Chicago XY."""
+        scale = (MINIMAP_HALF * 2.0) / max(self._lens_width, 1e-3)
+        rx = bx / scale
+        ry = bz / scale
+        rad = math.radians(-(heading - 90.0))
+        c, s = math.cos(rad), math.sin(rad)
+        dx = c * rx + s * ry
+        dy = -s * rx + c * ry
+        return px + dx, py + dy
+
     def _on_right_click(self) -> None:
-        if self.paused:
+        if self.gps.waypoint is not None or self.paused:
             self.clear_waypoint()
 
     def clear_waypoint_key(self) -> bool:
-        """C-key clear while pause map is open (called from app)."""
-        if self.paused:
+        """C-key clears active GPS (pause map or live route)."""
+        if self.gps.waypoint is not None or self.paused:
             self.clear_waypoint()
             return True
         return False
 
     # ------------------------------------------------------------------ GPS
-    def set_waypoint(self, x: float, y: float) -> None:
-        graph = self.graph
+    def _ensure_graph(self) -> None:
+        if self.gps.graph is not None:
+            return
+        graph = getattr(self.app, "_traffic_lanes_graph", None)
         if graph is None:
-            self._waypoint = (x, y)
-            self._rebuild_gps_mesh([])
+            police = getattr(self.app, "_police", None)
+            if police is not None:
+                graph = getattr(police, "graph", None)
+        if graph is not None:
+            self.graph = graph
+            self.gps.graph = graph
+
+    def set_waypoint(self, x: float, y: float) -> None:
+        self._ensure_graph()
+        if not self.gps.set_destination(x, y):
             return
-        nid = graph.nearest_node(x, y, max_dist=60.0)
-        if nid is None:
-            return
-        node = graph.nodes[nid]
-        self._waypoint = (node.x, node.y)
         self._compute_route()
         self._refresh_pause_markers()
 
     def clear_waypoint(self) -> None:
-        self._waypoint = None
-        self._route_nodes = []
-        self._route_pts = []
+        self.gps.clear()
+        self._gps_mesh_pts = []
         self._rebuild_gps_mesh([])
         self._wp_blip.hide()
         self._wp_pointer.hide()
         self._pause_wp.hide()
+        self._turn_banner_root.hide()
+        self._turn_banner_text = ""
 
     def _compute_route(self) -> None:
-        graph = self.graph
+        self._ensure_graph()
         player = getattr(self.app, "_player_car", None)
-        if graph is None or player is None or self._waypoint is None:
+        if player is None or self.gps.waypoint is None:
             return
         px, py = player._car_pos[0], player._car_pos[1]
-        start = graph.nearest_node(px, py, max_dist=60.0)
-        goal = graph.nearest_node(
-            self._waypoint[0], self._waypoint[1], max_dist=60.0
-        )
-        if start is None or goal is None:
-            return
-        path = graph.astar(start, goal)
-        if not path:
-            self._route_nodes = []
-            self._route_pts = []
-            self._rebuild_gps_mesh([])
-            return
-        self._route_nodes = path
-        self._route_pts = [(graph.nodes[i].x, graph.nodes[i].y) for i in path]
-        # Prepend player position for a continuous ribbon.
-        pts = [(px, py)] + self._route_pts
+        heading = float(player._car_heading)
+        pts = self.gps.compute_route(px, py, heading)
+        self._gps_mesh_pts = list(pts)
         self._rebuild_gps_mesh(pts)
 
     def _rebuild_gps_mesh(self, pts: list[tuple[float, float]]) -> None:
-        self._gps_root.getChildren().detach()
+        for child in self._gps_root.getChildren():
+            child.removeNode()
         if len(pts) < 2:
             return
-        segs: list[tuple[float, float, float, float, float, float]] = []
-        for i in range(len(pts) - 1):
-            segs.append(
-                (
-                    pts[i][0],
-                    pts[i][1],
-                    pts[i + 1][0],
-                    pts[i + 1][1],
-                    GPS_WIDTH,
-                    GPS_Z,
+
+        def _segs(width: float, z: float) -> list[tuple[float, float, float, float, float, float]]:
+            out: list[tuple[float, float, float, float, float, float]] = []
+            for i in range(len(pts) - 1):
+                out.append(
+                    (
+                        pts[i][0],
+                        pts[i][1],
+                        pts[i + 1][0],
+                        pts[i + 1][1],
+                        width,
+                        z,
+                    )
                 )
+            return out
+
+        def _style_gps(np: NodePath, rgba: tuple[float, float, float, float]) -> None:
+            np.setMaterial(rgba_material(rgba), 1)
+            np.setColor(*rgba)
+            np.setLightOff(1)
+            # Depth ON at GPS_Z ≫ road Z so the ribbon stays on top in the RTT.
+            np.setDepthTest(True)
+            np.setDepthWrite(True)
+            self._mask_map_only(np)
+
+        # Triple-stroke ribbon: black outline → orange body → bright gold core.
+        outline = self._gps_root.attachNewNode(
+            make_flat_deck_batch(
+                _segs(GPS_OUTLINE_WIDTH, GPS_Z - 0.08),
+                0.1,
+                name="gps_route_outline",
+                top_only=True,
             )
-        node = self._gps_root.attachNewNode(
-            make_flat_deck_batch(segs, 0.02, name="gps_ribbon", top_only=True)
         )
-        node.setMaterial(rgba_material(GPS_RGBA), 1)
-        node.setTransparency(TransparencyAttrib.MAlpha)
-        node.setColor(*GPS_RGBA)
-        node.setLightOff(1)
-        self._mask_map_only(node)
+        _style_gps(outline, GPS_OUTLINE_RGBA)
 
-    def _trim_route(self, px: float, py: float) -> None:
-        if len(self._route_pts) < 2:
-            return
-        # Drop passed waypoints behind the player.
-        while len(self._route_pts) >= 2:
-            ax, ay = self._route_pts[0]
-            bx, by = self._route_pts[1]
-            abx, aby = bx - ax, by - ay
-            apx, apy = px - ax, py - ay
-            ab2 = abx * abx + aby * aby
-            if ab2 < 1e-8:
-                self._route_pts.pop(0)
-                if self._route_nodes:
-                    self._route_nodes.pop(0)
-                continue
-            t = (apx * abx + apy * aby) / ab2
-            if t < 0.85:
-                break
-            self._route_pts.pop(0)
-            if self._route_nodes:
-                self._route_nodes.pop(0)
-        pts = [(px, py)] + self._route_pts
-        self._rebuild_gps_mesh(pts)
+        mid = self._gps_root.attachNewNode(
+            make_flat_deck_batch(
+                _segs(GPS_MID_WIDTH, GPS_Z - 0.04),
+                0.1,
+                name="gps_route_mid",
+                top_only=True,
+            )
+        )
+        _style_gps(mid, GPS_MID_RGBA)
 
-    def _dist_to_route(self, px: float, py: float) -> float:
-        best = 1e9
-        pts = self._route_pts
-        if len(pts) < 2:
-            if pts:
-                return math.hypot(pts[0][0] - px, pts[0][1] - py)
-            return best
-        for i in range(len(pts) - 1):
-            ax, ay = pts[i]
-            bx, by = pts[i + 1]
-            abx, aby = bx - ax, by - ay
-            ab2 = abx * abx + aby * aby or 1.0
-            t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab2))
-            qx, qy = ax + abx * t, ay + aby * t
-            d = math.hypot(px - qx, py - qy)
-            if d < best:
-                best = d
-        return best
+        node = self._gps_root.attachNewNode(
+            make_flat_deck_batch(
+                _segs(GPS_CORE_WIDTH, GPS_Z),
+                0.1,
+                name="gps_route_geom",
+                top_only=True,
+            )
+        )
+        _style_gps(node, GPS_CORE_RGBA)
 
     # ------------------------------------------------------------------ update
     def _update_task(self, task):
@@ -860,8 +1278,9 @@ class MinimapSystem:
         nr = MINIMAP_HALF + 0.012
         self._north_pip_root.setPos(nr * math.cos(n_ang), 0.0, nr * math.sin(n_ang))
 
-        self._update_blips(px, py, heading)
-        self._update_gps(px, py, dt)
+        self._update_blips(px, py, heading, dt)
+        self._update_gps(px, py, heading, dt)
+        self._update_turn_banner(px, py, heading)
         if self.paused:
             self._refresh_pause_markers()
 
@@ -887,13 +1306,15 @@ class MinimapSystem:
         scale = (MINIMAP_HALF * 2.0) / max(self._lens_width, 1e-3)
         return lx * scale, ly * scale, math.hypot(dx, dy)
 
-    def _update_blips(self, px: float, py: float, heading: float) -> None:
+    def _update_blips(
+        self, px: float, py: float, heading: float, dt: float
+    ) -> None:
         police = getattr(self.app, "_police", None)
         wanted = 0
         if police is not None:
             wanted = int(getattr(police.wanted, "wanted_stars", 0))
 
-        self._police_flash_t += self.app.clock.getDt()
+        self._police_flash_t += dt
         flash_red = (int(self._police_flash_t * POLICE_FLASH_HZ) % 2) == 0
 
         used = 0
@@ -923,15 +1344,18 @@ class MinimapSystem:
         for i in range(used, len(self._police_blips)):
             self._police_blips[i].hide()
 
-        # Waypoint
-        if self._waypoint is None:
+        # Waypoint — pulsing ring; clamp to bezel rim when off-radar.
+        if self.gps.waypoint is None:
             self._wp_blip.hide()
             self._wp_pointer.hide()
             return
-        wx, wy = self._waypoint
+        self._pulse_t += dt
+        pulse = 1.0 + 0.18 * math.sin(self._pulse_t * 5.5)
+        self._wp_blip.setScale(pulse)
+        wx, wy = self.gps.waypoint
         bx, bz, _d = self._world_to_minimap(px, py, heading, wx, wy)
         r = math.hypot(bx, bz)
-        rim = MINIMAP_HALF - 0.02
+        rim = MINIMAP_HALF - WAYPOINT_RADIUS
         if r > rim and r > 1e-6:
             sx, sz = bx * rim / r, bz * rim / r
             self._wp_blip.setPos(sx, 0.0, sz)
@@ -945,25 +1369,88 @@ class MinimapSystem:
             self._wp_blip.show()
             self._wp_pointer.hide()
 
-    def _update_gps(self, px: float, py: float, dt: float) -> None:
-        if self._waypoint is None:
+    def _update_gps(
+        self, px: float, py: float, heading: float, dt: float
+    ) -> None:
+        if self.gps.waypoint is None:
             return
-        wx, wy = self._waypoint
+        wx, wy = self.gps.waypoint
         if math.hypot(wx - px, wy - py) <= ARRIVE_DIST:
             self.clear_waypoint()
-            self._arrive_flash_t = 2.2
+            self._arrive_flash_t = ARRIVE_FLASH
             self._arrive_text.show()
             return
 
-        self._recalc_cd = max(0.0, self._recalc_cd - dt)
-        if self._route_pts:
-            self._trim_route(px, py)
-            if self._dist_to_route(px, py) > OFF_ROUTE_DIST and self._recalc_cd <= 0.0:
+        self.gps.recalc_cd = max(0.0, self.gps.recalc_cd - dt)
+        if self.gps.route_pts:
+            pts = self.gps.trim(px, py)
+            # Only rebuild when the drawable polyline actually changed.
+            if pts != getattr(self, "_gps_mesh_pts", None):
+                self._gps_mesh_pts = list(pts)
+                self._rebuild_gps_mesh(pts)
+            if (
+                self.gps.dist_to_route(px, py) > OFF_ROUTE_DIST
+                and self.gps.recalc_cd <= 0.0
+            ):
                 self._compute_route()
-                self._recalc_cd = RECALC_THROTTLE
-        elif self._recalc_cd <= 0.0:
+                self.gps.recalc_cd = RECALC_THROTTLE
+        elif self.gps.recalc_cd <= 0.0:
             self._compute_route()
-            self._recalc_cd = RECALC_THROTTLE
+            self.gps.recalc_cd = RECALC_THROTTLE
+
+    def _update_turn_banner(
+        self, px: float, py: float, heading: float
+    ) -> None:
+        if self.gps.waypoint is None:
+            if not self._turn_banner_root.isHidden():
+                self._turn_banner_root.hide()
+            return
+
+        # Always show guidance while a destination is set — even before the
+        # first turn, or if the route is still computing.
+        info = self.gps.next_turn(px, py, heading)
+        if info is None:
+            trip = _format_trip(
+                math.hypot(
+                    self.gps.waypoint[0] - px, self.gps.waypoint[1] - py
+                )
+            )
+            icon, main, sub = "↑", "HEAD TO DESTINATION", ""
+            dist = math.hypot(
+                self.gps.waypoint[0] - px, self.gps.waypoint[1] - py
+            )
+            tx, ty = self.gps.waypoint
+        else:
+            icon, verb, dist, tx, ty = info
+            street = ""
+            street_fn = getattr(self.app, "_street_at", None)
+            if callable(street_fn):
+                street = str(street_fn(tx, ty) or "")
+                if street in ("Off road", "Local street"):
+                    street = ""
+            if verb == "ARRIVE":
+                main = f"{_format_dist(dist)}"
+                sub = "DESTINATION"
+            elif street:
+                main = f"{verb}  {_format_dist(dist)}"
+                sub = f"ONTO {street.upper()}"
+            else:
+                main = f"{verb}  {_format_dist(dist)}"
+                sub = ""
+            trip = _format_trip(self.gps.remaining_trip(px, py))
+
+        near = dist <= TURN_HIGHLIGHT_DIST
+        fg = TURN_NEAR_FG if near else TURN_FG
+        key = f"{icon}|{main}|{sub}|{trip}|{int(near)}"
+        if key != self._turn_banner_text:
+            self._turn_banner_text = key
+            self._turn_icon.setText(icon)
+            self._turn_icon.setFg(fg)
+            self._turn_main.setText(main)
+            self._turn_main.setFg(fg)
+            self._turn_street.setText(sub)
+            self._turn_trip.setText(trip)
+        self._turn_banner_root.show()
 
     def _refresh_pause_markers(self) -> None:
         player = getattr(self.app, "_player_car", None)
@@ -974,8 +1461,8 @@ class MinimapSystem:
         self._pause_player.setPos(u, 0.0, v)
         # Rotate chevron by player heading (north-up map: heading 90 = up).
         self._pause_player.setR(-(player._car_heading - 90.0))
-        if self._waypoint is not None:
-            wu, wv = self._world_to_pause_uv(*self._waypoint)
+        if self.gps.waypoint is not None:
+            wu, wv = self._world_to_pause_uv(*self.gps.waypoint)
             self._pause_wp.setPos(wu, 0.0, wv)
             self._pause_wp.show()
         else:
