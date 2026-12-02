@@ -91,6 +91,13 @@ POLICE_BLIP_R = 0.012
 POLICE_RANGE = 85.0  # ~2 miles
 POLICE_FLASH_HZ = 4.0  # 0.25 s cycle
 
+REPAIR_BLIP_R = 0.014
+REPAIR_BLIP_RGBA = (0.08, 0.95, 0.82, 1.0)
+REPAIR_BLIP_COOLDOWN_RGBA = (0.48, 0.44, 0.38, 0.85)
+REPAIR_PAUSE_R = 0.011
+REPAIR_CLICK_SNAP_U = 18.0  # world units — pause-map icon hit radius
+REPAIR_EMERGENCY_HP = 40
+
 GPS_CORE_WIDTH = 0.55
 GPS_MID_WIDTH = 0.95
 GPS_OUTLINE_WIDTH = 1.35
@@ -246,6 +253,29 @@ def _make_cross(size: float = 0.018, thick: float = 0.004) -> NodePath:
     for np in (h, v):
         np.setColor(*WAYPOINT_RGBA)
         np.setTransparency(TransparencyAttrib.MAlpha)
+    return root
+
+
+def _make_repair_blip(size: float = REPAIR_BLIP_R) -> NodePath:
+    """Cyan-teal wrench / gas-pump icon for repair stations (aspect2d XZ)."""
+    root = NodePath("repair-blip")
+    # Pump body
+    cm = CardMaker("pump-body")
+    cm.setFrame(-size * 0.35, size * 0.35, -size * 0.55, size * 0.35)
+    body = root.attachNewNode(cm.generate())
+    # Wrench handle (diagonal accent)
+    cm2 = CardMaker("wrench-arm")
+    cm2.setFrame(-size * 0.12, size * 0.12, -size * 0.15, size * 0.85)
+    arm = root.attachNewNode(cm2.generate())
+    arm.setR(35.0)
+    # Fuel nozzle tip
+    cm3 = CardMaker("nozzle")
+    cm3.setFrame(size * 0.15, size * 0.55, size * 0.15, size * 0.45)
+    tip = root.attachNewNode(cm3.generate())
+    for np in (body, arm, tip):
+        np.setColor(*REPAIR_BLIP_RGBA)
+        np.setTransparency(TransparencyAttrib.MAlpha)
+    root.setTransparency(TransparencyAttrib.MAlpha)
     return root
 
 
@@ -830,6 +860,21 @@ class MinimapSystem:
         self._wp_pointer.setBin("fixed", 59)
         self._wp_pointer.hide()
 
+        # NFS repair / gas station blips (one per station).
+        self._repair_blips: list[NodePath] = []
+        system = getattr(self.app, "_repair_stations", None)
+        n_stations = len(getattr(system, "stations", ()) or ())
+        # Pool sized for catalogue even if system installs after minimap ctor.
+        from city.repair_stations import station_sites
+
+        n_stations = max(n_stations, len(station_sites()))
+        for i in range(n_stations):
+            blip = _make_repair_blip(REPAIR_BLIP_R)
+            blip.reparentTo(self._hud_root)
+            blip.setBin("fixed", 58)
+            blip.hide()
+            self._repair_blips.append(blip)
+
         self._arrive_text = OnscreenText(
             text="ARRIVED AT DESTINATION",
             parent=a2d,
@@ -984,6 +1029,19 @@ class MinimapSystem:
         self._pause_wp.setBin("fixed", 69)
         self._pause_wp.hide()
 
+        # Pause-map repair station icons (click → GPS).
+        self._pause_repair_blips: list[NodePath] = []
+        from city.repair_stations import station_sites
+
+        for i, site in enumerate(station_sites()):
+            blip = _make_repair_blip(REPAIR_PAUSE_R)
+            blip.reparentTo(self._pause_root)
+            u, v = self._world_to_pause_uv(site.cx, site.cy)
+            blip.setPos(u, 0.0, v)
+            blip.setBin("fixed", 69)
+            blip.setColorScale(*REPAIR_BLIP_RGBA)
+            self._pause_repair_blips.append(blip)
+
     def _world_to_pause_uv(self, wx: float, wy: float) -> tuple[float, float]:
         """Map world XY → pause-card local XZ (aspect2d card space)."""
         # Square film centred on plate; card shows full film (letterboxed plate).
@@ -1075,7 +1133,14 @@ class MinimapSystem:
         hit = self._pause_click_to_world(pt[0], pt[2])
         if hit is None:
             return True  # consumed (clicked dimmer / bezel, not world)
-        self.set_waypoint(hit[0], hit[1])
+        wx, wy = hit
+        # Prefer snapping onto a repair / gas station icon when close.
+        system = getattr(self.app, "_repair_stations", None)
+        if system is not None:
+            station = system.station_at_world(wx, wy, radius=REPAIR_CLICK_SNAP_U)
+            if station is not None:
+                wx, wy = station.site.cx, station.site.cy
+        self.set_waypoint(wx, wy)
         return True
 
     def try_minimap_click(self) -> bool:
@@ -1344,6 +1409,8 @@ class MinimapSystem:
         for i in range(used, len(self._police_blips)):
             self._police_blips[i].hide()
 
+        self._update_repair_blips(px, py, heading)
+
         # Waypoint — pulsing ring; clamp to bezel rim when off-radar.
         if self.gps.waypoint is None:
             self._wp_blip.hide()
@@ -1368,6 +1435,60 @@ class MinimapSystem:
             self._wp_blip.setPos(bx, 0.0, bz)
             self._wp_blip.show()
             self._wp_pointer.hide()
+
+    def _update_repair_blips(self, px: float, py: float, heading: float) -> None:
+        """Cyan wrench icons; rim-clamp nearest ready station when HP is critical."""
+        system = getattr(self.app, "_repair_stations", None)
+        stations = list(getattr(system, "stations", ()) or ())
+        if not stations:
+            for blip in self._repair_blips:
+                blip.hide()
+            return
+
+        police = getattr(self.app, "_police", None)
+        hp = float(getattr(police, "player_health", 100)) if police else 100.0
+        emergency = hp <= REPAIR_EMERGENCY_HP
+
+        # Find nearest ready station for emergency rim clamp.
+        nearest_i = -1
+        nearest_d = float("inf")
+        if emergency:
+            for i, station in enumerate(stations):
+                if not station.ready:
+                    continue
+                d = math.hypot(station.site.cx - px, station.site.cy - py)
+                if d < nearest_d:
+                    nearest_d = d
+                    nearest_i = i
+
+        rim = MINIMAP_HALF - REPAIR_BLIP_R
+        for i, blip in enumerate(self._repair_blips):
+            if i >= len(stations):
+                blip.hide()
+                continue
+            station = stations[i]
+            bx, bz, dist = self._world_to_minimap(
+                px, py, heading, station.site.cx, station.site.cy
+            )
+            r = math.hypot(bx, bz)
+            # Only draw stations inside the radar, unless emergency nearest.
+            if r > rim:
+                if emergency and i == nearest_i and r > 1e-6:
+                    bx *= rim / r
+                    bz *= rim / r
+                else:
+                    blip.hide()
+                    continue
+            blip.setPos(bx, 0.0, bz)
+            rgba = REPAIR_BLIP_RGBA if station.ready else REPAIR_BLIP_COOLDOWN_RGBA
+            blip.setColorScale(*rgba)
+            # Slight pulse when ready + emergency so the rim icon pops.
+            if emergency and i == nearest_i and station.ready:
+                pulse = 1.0 + 0.22 * abs(math.sin(self.app.clock.getFrameTime() * 6.0))
+                blip.setScale(pulse)
+            else:
+                blip.setScale(1.0)
+            blip.show()
 
     def _update_gps(
         self, px: float, py: float, heading: float, dt: float
@@ -1467,3 +1588,14 @@ class MinimapSystem:
             self._pause_wp.show()
         else:
             self._pause_wp.hide()
+
+        # Tint pause-map repair icons by cooldown state.
+        system = getattr(self.app, "_repair_stations", None)
+        stations = list(getattr(system, "stations", ()) or ())
+        for i, blip in enumerate(getattr(self, "_pause_repair_blips", []) or ()):
+            if i >= len(stations):
+                continue
+            rgba = (
+                REPAIR_BLIP_RGBA if stations[i].ready else REPAIR_BLIP_COOLDOWN_RGBA
+            )
+            blip.setColorScale(*rgba)

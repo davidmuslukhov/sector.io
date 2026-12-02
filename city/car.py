@@ -136,7 +136,8 @@ class CarController:
             body.wrtReparentTo(static)
             detail.wrtReparentTo(static)
             static.flattenStrong()
-        self._car_body_half_z = size[2] / 2
+        # Tire bottom at local z≈-0.51 (centre -0.34, radius 0.17).
+        self._car_body_half_z = 0.51 * _CAR_WORLD_SCALE
         self._car_grade_z = road_top
         self._car_z = road_top + self._car_body_half_z
         self._car_origin_x = origin_x
@@ -3457,8 +3458,8 @@ class CarController:
 class PlayerCar:
     """Keyboard-driven car: W gas, S brake, A/D steer; ↑/↓ set cruise limit."""
 
-    # Template body half-height before world scale.
-    _BODY_HALF_Z = 0.5 * _CAR_WORLD_SCALE
+    # Origin → tire contact along local +Z (tire centre -0.34, radius 0.17).
+    _BODY_HALF_Z = 0.51 * _CAR_WORLD_SCALE
     # Speeds in m/s; HUD uses ×3.6 → km/h. Motion converts via _UNITS_PER_M.
     _MS_PER_KMH = 1.0 / 3.6
     _SPEED_BASE_KMH = 100.0

@@ -54,7 +54,8 @@ COLLECTOR_WIDTH, COLLECTOR_Z = 0.35, 0.01
 SUBURBAN_WIDTH, SUBURBAN_Z = 0.50, 0.02
 ARTERIAL_WIDTH, ARTERIAL_Z = 0.55, 0.02
 DIAGONAL_WIDTH, DIAGONAL_Z = 0.55, 0.02
-EXPRESSWAY_WIDTH, EXPRESSWAY_Z = 0.85, 0.03
+# Same deck height as arterials — hierarchy is width/LOD, not elevation.
+EXPRESSWAY_WIDTH, EXPRESSWAY_Z = 0.85, 0.02
 
 ROAD_WIDTH = 0.275  # lot metric; per-route width overrides ribbon size
 BYRNE = (-32.0, -15.0)

@@ -38,6 +38,18 @@ def _pocket_voids() -> tuple[tuple[float, float, float, float], ...]:
         _POCKET_VOIDS = pocket_park_voids()
     return _POCKET_VOIDS
 
+
+_REPAIR_VOIDS: tuple[tuple[float, float, float, float], ...] | None = None
+
+
+def _repair_voids() -> tuple[tuple[float, float, float, float], ...]:
+    global _REPAIR_VOIDS
+    if _REPAIR_VOIDS is None:
+        from city.repair_stations import repair_station_voids
+
+        _REPAIR_VOIDS = repair_station_voids()
+    return _REPAIR_VOIDS
+
 # ---------------------------------------------------------------------------
 # Scale / layout (2× Chicago)
 # ---------------------------------------------------------------------------
@@ -207,7 +219,9 @@ def _in_loop(x: float, y: float) -> bool:
 def _in_void(x: float, y: float) -> bool:
     if any(_in_bbox(x, y, v) for v in VOIDS):
         return True
-    return any(_in_bbox(x, y, v) for v in _pocket_voids())
+    if any(_in_bbox(x, y, v) for v in _pocket_voids()):
+        return True
+    return any(_in_bbox(x, y, v) for v in _repair_voids())
 
 
 def _in_zone1(x: float, y: float) -> bool:

@@ -1104,6 +1104,10 @@ def build_downtown_highrises(
     _load_roads(arterials)
     _grant_park(grant)
     reserves = _build_landmarks(landmarks, night)
+    # NFS drive-through repair pads — keep downtown infill off corner lots.
+    from city.repair_stations import repair_station_voids
+
+    reserves.extend(repair_station_voids())
     _build_infill(highrises, night, reserves)
 
     landmarks.flattenStrong()

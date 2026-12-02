@@ -1253,6 +1253,25 @@ def make_highway_ribbon(
     return node
 
 
+def flat_deck_surface_z(
+    z_center: float,
+    thickness: float,
+    *,
+    top_only: bool = True,
+) -> float:
+    """World Z of the drivable asphalt for ``make_flat_deck_batch``.
+
+    Axis-aligned Chicago ribbons use ``top_only=True``: the card sits on the
+    slab underside (``z_center - thickness/2``) with a 0.002 lift so it clears
+    the baseplate. Full slabs put the top at ``z_center + thickness/2``.
+    Vehicles must use this helper — ``road_z + thickness/2`` floats them.
+    """
+    hz = thickness * 0.5
+    if top_only:
+        return float(z_center) - hz + 0.002
+    return float(z_center) + hz
+
+
 def make_flat_deck_batch(
     segments: list[tuple[float, float, float, float, float, float]],
     thickness: float,
@@ -1293,10 +1312,10 @@ def make_flat_deck_batch(
         # Full slabs center on zc; top-only cards sit on the slab underside
         # (flush with the baseplate) and keep hierarchy via zc / z_offset.
         if top_only:
-            z_top = zc - hz + 0.002
+            z_top = flat_deck_surface_z(zc, thickness, top_only=True)
             z_bot = None
         else:
-            z_top = zc + hz
+            z_top = flat_deck_surface_z(zc, thickness, top_only=False)
             z_bot = zc - hz
         for x, y in ((lx0, ly0), (rx0, ry0), (rx1, ry1), (lx1, ly1)):
             vertex.addData3(x, y, z_top)

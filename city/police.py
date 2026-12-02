@@ -1928,6 +1928,14 @@ class PolicePursuitManager:
         self._wanted_root.show()
         self._refresh_wanted_hud(force=True)
 
+    def repair_player(self) -> None:
+        """Instant NFS drive-through heal — full HP, clear wreck FX; wanted stays."""
+        self.player_health = self.max_health
+        for puff, _life in self._smoke:
+            puff.removeNode()
+        self._smoke.clear()
+        self._refresh_health_hud(force=True)
+
     def _on_restart_key(self) -> None:
         if not self.game_over:
             return

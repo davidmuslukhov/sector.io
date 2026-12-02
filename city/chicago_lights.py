@@ -27,6 +27,7 @@ from city.materials import rgba_material
 from city.mesh import (
     arterial_junctions,
     box_instance,
+    flat_deck_surface_z,
     make_glow_disk,
     z_cylinder_instance,
 )
@@ -105,7 +106,7 @@ MAST_ARM = 0.22
 RES_H = 0.45
 RES_ARM = 0.10
 
-# Road decks use top_only: surface = z_offset - thickness/2 + 0.002 (see mesh).
+# Road decks use top_only cards (see mesh.flat_deck_surface_z).
 _ROAD_THICKNESS = 0.1
 _POOL_LIFT = 0.004  # just above asphalt — avoids z-fight without floating
 POOL_R_MAJOR = 0.48
@@ -123,7 +124,7 @@ POOL_ALPHA = 0.40
 
 def _deck_top(z_offset: float = 0.0) -> float:
     """Match make_flat_deck_batch(top_only=True) road surface."""
-    return float(z_offset) - _ROAD_THICKNESS * 0.5 + 0.002
+    return flat_deck_surface_z(float(z_offset), _ROAD_THICKNESS, top_only=True)
 
 LIGHTS_HIDE_DIST = 150.0
 LIGHTS_VIEW_FACTOR = 0.18

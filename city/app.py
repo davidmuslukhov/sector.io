@@ -52,6 +52,7 @@ from city.materials import (
 from city.mesh import (
     _dist2_point_segment,
     box_instance,
+    flat_deck_surface_z,
     make_flat_deck_batch,
     make_highway_ribbon,
     make_sky_dome,
@@ -86,6 +87,10 @@ from city.chicago_parks import (
 )
 from city.chicago_signals import build_chicago_signals
 from city.plan import default_city_plan
+from city.repair_stations import (
+    build_repair_stations,
+    install_repair_station_system,
+)
 from city.signals import TrafficLightController
 
 _PARK_HIDE_DIST = PARKS_HIDE_DIST
@@ -180,6 +185,8 @@ class CityApp(ShowBase):
         self._build_chicago_parks()
         self._build_chicago_cta()
         self._build_chicago_lights(arterials)
+        # NFS drive-through repair / gas stations (after housing + downtown voids).
+        self._build_repair_stations()
         self._build_ground(hwy, road_z)
         self._build_lighting()
         self._build_traffic(plan, arterials, road_top)
@@ -559,7 +566,12 @@ class CityApp(ShowBase):
                 deck = parent.attachNewNode(
                     make_highway_ribbon(pts, route_width, road_thickness)
                 )
-                deck.setPos(0.0, 0.0, route_z)
+                # Ribbon geom is centred on Z=0 (top at +hz). Shift so the
+                # driving surface matches top_only arterial/expressway cards.
+                surface = flat_deck_surface_z(
+                    route_z, road_thickness, top_only=True
+                )
+                deck.setPos(0.0, 0.0, surface - road_thickness * 0.5)
                 deck.setMaterial(road_mat, 1)
                 for i in range(len(pts) - 1):
                     add_drive_seg(
@@ -791,6 +803,13 @@ class CityApp(ShowBase):
         self._lights_warmup_t = None
         self._lights_tiles_hidden = True
 
+    def _build_repair_stations(self) -> None:
+        """Need for Speed-style drive-through repair & gas stations."""
+        built = build_repair_stations(self.city)
+        self._repair_stations_root = built["root"]
+        self._repair_night_glow = built["night_glow"]
+        self._repair_stations_built = built
+
     def _build_signals(
         self, arterials: list, road_z: float, road_thickness: float
     ) -> None:
@@ -851,6 +870,7 @@ class CityApp(ShowBase):
         self._apply_day_cycle(self._day_cycle.sample(), force_sky=True)
 
     def _build_traffic(self, plan, arterials: list, road_top: float) -> None:
+        del road_top  # top_only decks sit below centre; see flat_deck_surface_z.
         self._cars: list[CarController] = []
         self._car = None
         self._player_car: PlayerCar | None = None
@@ -862,9 +882,12 @@ class CityApp(ShowBase):
         state = next((a for a in arterials if a.get("name") == "state"), None)
         if state is not None:
             st_w = float(state.get("width", plan.road_width))
-            # Deck top for this route + small lift so the body clears the ribbon.
+            # Match make_flat_deck_batch(top_only=True) asphalt (not slab centre).
             z_off = float(state.get("z_offset", 0.0))
-            surface_z = road_top + z_off + 0.02
+            hwy = self._hwy
+            thickness = float(hwy.get("road_thickness", 0.1))
+            route_z = float(hwy.get("road_z", 0.0)) + z_off
+            surface_z = flat_deck_surface_z(route_z, thickness, top_only=True)
             spawn_x = -st_w / 4.0
             spawn_y = -1.5
             spawn_h = -90.0
@@ -906,9 +929,26 @@ class CityApp(ShowBase):
                 collision_world=world,
             )
             self._minimap = MinimapSystem(self, arterials)
+            # Live repair triggers + HUD (needs player / police health).
+            built = getattr(self, "_repair_stations_built", None)
+            if built is not None:
+                self._repair_stations = install_repair_station_system(self, built)
+                self.taskMgr.add(
+                    self._repair_stations_task, "update-repair-stations", sort=40
+                )
+            else:
+                self._repair_stations = None
         else:
             self._minimap = None
+            self._repair_stations = None
         self._sim_paused = False
+
+    def _repair_stations_task(self, task):
+        system = getattr(self, "_repair_stations", None)
+        if system is None:
+            return task.cont
+        system.update(self.clock.getDt())
+        return task.cont
 
     def _setup_camera(self, plan, road_z: float) -> None:
         del plan
@@ -1128,6 +1168,7 @@ class CityApp(ShowBase):
         flicker = getattr(self, "_lights_flicker_root", None)
         skyline = getattr(self, "_downtown_night_glow", None)
         park_glow = getattr(self, "_park_night_glow", None)
+        repair_glow = getattr(self, "_repair_night_glow", None)
         if skyline is not None:
             if on:
                 skyline.show()
@@ -1138,6 +1179,11 @@ class CityApp(ShowBase):
                 park_glow.show()
             else:
                 park_glow.hide()
+        if repair_glow is not None:
+            if on:
+                repair_glow.show()
+            else:
+                repair_glow.hide()
         if bulbs is None or pools is None:
             return
         if on:
