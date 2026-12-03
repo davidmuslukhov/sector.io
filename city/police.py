@@ -191,6 +191,7 @@ class WantedLevelManager:
         self._offroad_cd = 0.0
         self._colliding = False
         self._frozen = False
+        self._hiding = False
 
     def reset(self) -> None:
         self.wanted_stars = 0
@@ -204,6 +205,7 @@ class WantedLevelManager:
         self._offroad_cd = 0.0
         self._colliding = False
         self._frozen = False
+        self._hiding = False
 
     def freeze(self) -> None:
         self._frozen = True
@@ -286,6 +288,7 @@ class WantedLevelManager:
         player_speed_u: float,
         on_road: bool,
         colliding: bool,
+        hiding: bool = False,
     ) -> None:
         if self._frozen:
             return
@@ -293,18 +296,25 @@ class WantedLevelManager:
         self._traffic_cd = max(0.0, self._traffic_cd - dt)
         self._offroad_cd = max(0.0, self._offroad_cd - dt)
         self._colliding = colliding
+        self._hiding = bool(hiding)
 
         if not on_road and player_speed_u > min(
             OFF_ROAD_HEAT_SPEED, OFF_ROAD_HEAT_SPEED_PRACTICAL
         ):
             self.notify_offroad_reckless()
 
-        cops_near = (
+        # Hide spots only break when a cruiser is in CLOSE_RANGE; otherwise
+        # parked players can shed heat even if CPD is still "in the area".
+        pursuit_contact = (
             self.wanted_stars > 0
-            and min_cop_dist <= EVASION_RANGE
             and math.isfinite(min_cop_dist)
+            and (
+                min_cop_dist <= CLOSE_RANGE
+                if self._hiding
+                else min_cop_dist <= EVASION_RANGE
+            )
         )
-        if cops_near:
+        if pursuit_contact:
             self.evasion_timer = 0.0
             self.tier_pursuit_timer += dt
             self.total_pursuit_timer += dt
@@ -314,10 +324,13 @@ class WantedLevelManager:
         # No cops in proximity (or none active) — tick evasion cooldown.
         if self.wanted_stars <= 0:
             self.evasion_timer = 0.0
+            self._hiding = False
             return
         if colliding:
             return
-        self.evasion_timer += dt
+        # Park / stadium hide spots decay heat twice as fast while parked.
+        rate = 2.0 if self._hiding else 1.0
+        self.evasion_timer += dt * rate
         if self.evasion_timer >= EVASION_DROP_TIME:
             self.evasion_timer = 0.0
             self.set_stars(self.wanted_stars - 1)
@@ -772,6 +785,19 @@ class PolicePursuitManager:
         self._wanted_cd_bg.hide()
         self._wanted_cd_fill.hide()
 
+        self._hiding_text = OnscreenText(
+            text="HIDING",
+            parent=self._wanted_root,
+            pos=(0.0, -0.078),
+            scale=0.028,
+            fg=(0.55, 0.92, 0.72, 1.0),
+            shadow=(0.0, 0.0, 0.0, 0.8),
+            align=TextNode.ACenter,
+            mayChange=False,
+        )
+        self._hiding_text.setBin("fixed", 52)
+        self._hiding_text.hide()
+
     def _setup_proximity_hud(self) -> None:
         """Police proximity scanner — bracketed threat tier, no exact coords."""
         panel_w, panel_h = 0.56, 0.11
@@ -904,6 +930,7 @@ class PolicePursuitManager:
         self._health_fill.hide()
         self._health_text.hide()
         self._wanted_root.hide()
+        self._hiding_text.hide()
         self._radar_root.hide()
         self._pursuit_text.hide()
         self._pursuit_arrow_root.hide()
@@ -912,6 +939,7 @@ class PolicePursuitManager:
         del force
         stars = self.wanted.wanted_stars
         evade_t = self.wanted.evasion_timer
+        hiding = bool(getattr(self.wanted, "_hiding", False))
         t = self.app.clock.getFrameTime()
 
         if stars <= 0:
@@ -924,6 +952,7 @@ class PolicePursuitManager:
                 )
             self._wanted_cd_bg.hide()
             self._wanted_cd_fill.hide()
+            self._hiding_text.hide()
             return
 
         # Active pursuit strobe vs evasion cooldown pulse.
@@ -948,6 +977,11 @@ class PolicePursuitManager:
                 star.setColor(*lit)
             else:
                 star.setColor(*_STAR_INACTIVE)
+
+        if hiding:
+            self._hiding_text.show()
+        else:
+            self._hiding_text.hide()
 
     def _refresh_health_hud(self, *, force: bool = False) -> None:
         hp = self.player_health
@@ -1805,12 +1839,23 @@ class PolicePursuitManager:
         on_road = True
         if hasattr(player, "_on_road"):
             on_road = bool(player._on_road())
+        hiding = False
+        landmarks = getattr(self.app, "_landmarks", None)
+        if landmarks is not None:
+            hiding = landmarks.update_hiding(
+                px=px,
+                py=py,
+                speed_u=player_speed_u,
+                min_cop_dist=min_dist,
+                wanted_stars=self.wanted.wanted_stars,
+            )
         self.wanted.update_wanted_system(
             dt,
             min_cop_dist=min_dist,
             player_speed_u=player_speed_u,
             on_road=on_road,
             colliding=colliding,
+            hiding=hiding,
         )
         self._refresh_wanted_hud()
 

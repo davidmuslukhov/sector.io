@@ -562,6 +562,37 @@ def _merchandise_mart(
     return (cx - sx * 0.5 - 0.1, cy - sy * 0.5 - 0.1, cx + sx * 0.5 + 0.1, cy + sy * 0.5 + 0.1)
 
 
+def _water_tower(
+    landmarks: NodePath, night: NodePath
+) -> tuple[float, float, float, float]:
+    """Chicago Water Tower — limestone turret on Michigan near Chicago Ave."""
+    cx, cy = 5.3, 40.0
+    stone = rgba_material(LIMESTONE, shininess=18.0)
+    # Square base + attached pumping-station annex.
+    _box(landmarks, cx, cy, 0.85, 0.85, 1.1, stone)
+    _box(landmarks, cx + 0.7, cy, 0.7, 0.95, 0.55, stone)
+    # Octagonal shaft (cylinder stand-in) + pitched cap.
+    shaft = z_cylinder_instance(landmarks, 0.28, 1.6, segments=8)
+    shaft.setPos(cx, cy, 1.1 + 0.8)
+    shaft.setMaterial(stone, 1)
+    cap = landmarks.attachNewNode(make_pyramid(0.55, 0.55, 0.45))
+    cap.setPos(cx, cy, 2.7)
+    cap.setMaterial(stone, 1)
+    # Corner pinnacles.
+    for ox, oy in ((-0.32, -0.32), (0.32, -0.32), (-0.32, 0.32), (0.32, 0.32)):
+        pin = z_cylinder_instance(landmarks, 0.05, 0.55, segments=6)
+        pin.setPos(cx + ox, cy + oy, 1.35)
+        pin.setMaterial(stone, 1)
+        tip = landmarks.attachNewNode(make_pyramid(0.12, 0.12, 0.14))
+        tip.setPos(cx + ox, cy + oy, 1.9)
+        tip.setMaterial(stone, 1)
+    # Warm crown glow at night.
+    beacon = box_instance(night, 0.2, 0.2, 0.12)
+    beacon.setPos(cx, cy, 3.05)
+    beacon.setMaterial(_emissive((1.0, 0.92, 0.7), 1.3), 1)
+    return (cx - 0.55, cy - 0.55, cx + 1.15, cy + 0.55)
+
+
 def _build_landmarks(
     landmarks: NodePath, night: NodePath
 ) -> list[tuple[float, float, float, float]]:
@@ -575,11 +606,16 @@ def _build_landmarks(
         _prudential,
         _marina_city,
         _merchandise_mart,
+        _water_tower,
     ):
         box = builder(landmarks, night)
         reserves.append(box)
         # Ground-level OBB from the landmark reserve AABB (setbacks ignored).
         register_aabb(box[0], box[1], box[2], box[3])
+    # Civic stadium / pier pads outside downtown also keep infill clear if nearby.
+    from city.landmarks import landmark_voids
+
+    reserves.extend(landmark_voids())
     return reserves
 
 

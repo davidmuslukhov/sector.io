@@ -87,6 +87,11 @@ from city.chicago_parks import (
 )
 from city.chicago_signals import build_chicago_signals
 from city.plan import default_city_plan
+from city.landmarks import (
+    build_civic_landmarks,
+    install_landmark_system,
+    landmark_near,
+)
 from city.repair_stations import (
     build_repair_stations,
     install_repair_station_system,
@@ -183,6 +188,8 @@ class CityApp(ShowBase):
         self._build_chicago_airports()
         # Civic parks / boulevard medians / pocket parks (after housing voids apply).
         self._build_chicago_parks()
+        # Navy Pier / Wrigley / United Center (after housing voids apply).
+        self._build_civic_landmarks()
         self._build_chicago_cta()
         self._build_chicago_lights(arterials)
         # NFS drive-through repair / gas stations (after housing + downtown voids).
@@ -338,12 +345,18 @@ class CityApp(ShowBase):
         # Minors: spatial tiles so zoomed-in views don't rasterize the whole metro.
         minor_tiles: dict[tuple[int, int], list] = {}
 
-        # Civic-park + airport voids — clip minor grid so lawns stay open.
+        # Civic-park + airport + stadium voids — clip minor grid so lawns stay open.
         _minor_voids = list(park_voids())
         try:
             from city.geo import AIRPORT_VOIDS as _AIRPORT_VOIDS
 
             _minor_voids.extend(_AIRPORT_VOIDS)
+        except Exception:
+            pass
+        try:
+            from city.landmarks import landmark_voids as _landmark_voids_fn
+
+            _minor_voids.extend(_landmark_voids_fn())
         except Exception:
             pass
 
@@ -787,6 +800,12 @@ class CityApp(ShowBase):
         self._park_pool_tiles = built["pool_tiles"]
         self._park_tiles_hidden = False
 
+    def _build_civic_landmarks(self) -> None:
+        """Navy Pier / Wrigley Field / United Center destination meshes."""
+        built = build_civic_landmarks(self.city)
+        self._civic_landmarks_root = built["root"]
+        self._civic_landmarks_night = built["night_glow"]
+
     def _build_chicago_lights(self, arterials: list) -> None:
         """Street-light poles + emissive bulbs + additive ground-glow pools."""
         built = build_chicago_lights(self.city, arterials)
@@ -928,6 +947,7 @@ class CityApp(ShowBase):
                 unit_count=8,
                 collision_world=world,
             )
+            self._landmarks = install_landmark_system(self)
             self._minimap = MinimapSystem(self, arterials)
             # Live repair triggers + HUD (needs player / police health).
             built = getattr(self, "_repair_stations_built", None)
@@ -941,6 +961,7 @@ class CityApp(ShowBase):
         else:
             self._minimap = None
             self._repair_stations = None
+            self._landmarks = None
         self._sim_paused = False
 
     def _repair_stations_task(self, task):
@@ -1169,6 +1190,7 @@ class CityApp(ShowBase):
         skyline = getattr(self, "_downtown_night_glow", None)
         park_glow = getattr(self, "_park_night_glow", None)
         repair_glow = getattr(self, "_repair_night_glow", None)
+        civic_glow = getattr(self, "_civic_landmarks_night", None)
         if skyline is not None:
             if on:
                 skyline.show()
@@ -1184,6 +1206,11 @@ class CityApp(ShowBase):
                 repair_glow.show()
             else:
                 repair_glow.hide()
+        if civic_glow is not None:
+            if on:
+                civic_glow.show()
+            else:
+                civic_glow.hide()
         if bulbs is None or pools is None:
             return
         if on:
@@ -1484,12 +1511,23 @@ class CityApp(ShowBase):
 
     def _location_at(self, x: float, y: float) -> str:
         """Neighborhood + municipality for car HUD, e.g. 'Newton, Surrey'."""
+        lm = landmark_near(x, y)
+        area_city = None
         for key, area, city in LOCATION_AREAS:
             district = self._districts.get(key)
             if district is None:
                 continue
             if self._point_in_ring(district["ring"], x, y):
-                return f"{area}, {city}"
+                area_city = f"{area}, {city}"
+                break
+        if lm is not None:
+            if area_city is not None:
+                # Prefer landmark title with neighborhood: "Willis Tower, The Loop"
+                neighborhood = area_city.split(",", 1)[0].strip()
+                return f"{lm.title}, {neighborhood}"
+            return lm.title
+        if area_city is not None:
+            return area_city
         return "Unknown area"
 
     def _street_at(self, x: float, y: float) -> str:

@@ -50,6 +50,18 @@ def _repair_voids() -> tuple[tuple[float, float, float, float], ...]:
         _REPAIR_VOIDS = repair_station_voids()
     return _REPAIR_VOIDS
 
+
+_LANDMARK_VOIDS: tuple[tuple[float, float, float, float], ...] | None = None
+
+
+def _landmark_voids() -> tuple[tuple[float, float, float, float], ...]:
+    global _LANDMARK_VOIDS
+    if _LANDMARK_VOIDS is None:
+        from city.landmarks import landmark_voids
+
+        _LANDMARK_VOIDS = landmark_voids()
+    return _LANDMARK_VOIDS
+
 # ---------------------------------------------------------------------------
 # Scale / layout (2× Chicago)
 # ---------------------------------------------------------------------------
@@ -221,7 +233,9 @@ def _in_void(x: float, y: float) -> bool:
         return True
     if any(_in_bbox(x, y, v) for v in _pocket_voids()):
         return True
-    return any(_in_bbox(x, y, v) for v in _repair_voids())
+    if any(_in_bbox(x, y, v) for v in _repair_voids()):
+        return True
+    return any(_in_bbox(x, y, v) for v in _landmark_voids())
 
 
 def _in_zone1(x: float, y: float) -> bool:

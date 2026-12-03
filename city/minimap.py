@@ -98,6 +98,12 @@ REPAIR_PAUSE_R = 0.011
 REPAIR_CLICK_SNAP_U = 18.0  # world units — pause-map icon hit radius
 REPAIR_EMERGENCY_HP = 40
 
+LANDMARK_BLIP_R = 0.013
+LANDMARK_PAUSE_R = 0.010
+LANDMARK_BLIP_RGBA = (1.0, 0.82, 0.18, 1.0)
+LANDMARK_CLICK_SNAP_U = 18.0
+LANDMARK_RADAR_RANGE = 120.0
+
 GPS_CORE_WIDTH = 0.55
 GPS_MID_WIDTH = 0.95
 GPS_OUTLINE_WIDTH = 1.35
@@ -124,15 +130,10 @@ PAUSE_H = PAUSE_Y1 - PAUSE_Y0
 PAUSE_FRAME_H = 1.60
 PAUSE_FRAME_W = PAUSE_FRAME_H * (PAUSE_W / PAUSE_H)
 
-LANDMARK_LABELS: tuple[tuple[str, float, float], ...] = (
-    ("THE LOOP", 0.0, 0.0),
-    ("O'HARE", -535.0, 322.0),
-    ("MIDWAY", -274.3, -311.2),
-    ("LINCOLN PARK", -5.0, 180.0),
-    ("EVANSTON", -20.0, 520.0),
-    ("OAK PARK", -320.0, 40.0),
-    ("HYDE PARK", 30.0, -280.0),
-)
+def _pause_landmark_labels() -> tuple[tuple[str, float, float], ...]:
+    from city.landmarks import pause_map_labels
+
+    return pause_map_labels()
 
 # Civic parks shown on the radar (muted emerald pads)
 _RADAR_PARKS = (
@@ -275,6 +276,27 @@ def _make_repair_blip(size: float = REPAIR_BLIP_R) -> NodePath:
     for np in (body, arm, tip):
         np.setColor(*REPAIR_BLIP_RGBA)
         np.setTransparency(TransparencyAttrib.MAlpha)
+    root.setTransparency(TransparencyAttrib.MAlpha)
+    return root
+
+
+def _make_landmark_blip(size: float = LANDMARK_BLIP_R) -> NodePath:
+    """Gold diamond POI marker (aspect2d XZ) — distinct from cyan repair icons."""
+    root = NodePath("landmark-blip")
+    cm = CardMaker("lm-diamond")
+    cm.setFrame(-size, size, -size, size)
+    card = root.attachNewNode(cm.generate())
+    card.setColor(*LANDMARK_BLIP_RGBA)
+    card.setTransparency(TransparencyAttrib.MAlpha)
+    card.setR(45.0)
+    # Inner darker diamond for contrast on the radar asphalt.
+    cm2 = CardMaker("lm-core")
+    s = size * 0.45
+    cm2.setFrame(-s, s, -s, s)
+    core = root.attachNewNode(cm2.generate())
+    core.setColor(0.15, 0.12, 0.05, 0.95)
+    core.setTransparency(TransparencyAttrib.MAlpha)
+    core.setR(45.0)
     root.setTransparency(TransparencyAttrib.MAlpha)
     return root
 
@@ -567,6 +589,7 @@ class MinimapSystem:
         self._police_flash_t = 0.0
         self._pulse_t = 0.0
         self._turn_banner_text = ""
+        self._gps_landmark_key: str | None = None
 
         self.graph: TrafficLanesGraph | None = getattr(
             app, "_traffic_lanes_graph", None
@@ -875,15 +898,27 @@ class MinimapSystem:
             blip.hide()
             self._repair_blips.append(blip)
 
+        # Landmark destination diamonds (one per catalog entry).
+        from city.landmarks import landmark_sites
+
+        self._landmark_blips: list[NodePath] = []
+        self._landmark_sites = landmark_sites()
+        for _ in self._landmark_sites:
+            blip = _make_landmark_blip(LANDMARK_BLIP_R)
+            blip.reparentTo(self._hud_root)
+            blip.setBin("fixed", 57)
+            blip.hide()
+            self._landmark_blips.append(blip)
+
         self._arrive_text = OnscreenText(
             text="ARRIVED AT DESTINATION",
             parent=a2d,
             pos=(0.0, 0.35),
             scale=0.055,
-            fg=(0.95, 0.85, 1.0, 1),
+            fg=(1.0, 0.88, 0.35, 1),
             shadow=(0.0, 0.0, 0.0, 0.85),
             align=TextNode.ACenter,
-            mayChange=False,
+            mayChange=True,
         )
         self._arrive_text.setBin("fixed", 70)
         self._arrive_text.hide()
@@ -988,7 +1023,7 @@ class MinimapSystem:
 
         # Landmark labels (aspect2d overlays on the pause card)
         self._pause_labels: list[OnscreenText] = []
-        for title, wx, wy in LANDMARK_LABELS:
+        for title, wx, wy in _pause_landmark_labels():
             u, v = self._world_to_pause_uv(wx, wy)
             # Only label if roughly on the plate.
             if abs(u) > half_w * 0.98 or abs(v) > half_h * 0.98:
@@ -997,7 +1032,7 @@ class MinimapSystem:
                 text=title,
                 parent=self._pause_root,
                 pos=(u, v),
-                scale=0.032,
+                scale=0.028,
                 fg=(0.92, 0.94, 0.98, 0.92),
                 shadow=(0.0, 0.0, 0.0, 0.75),
                 align=TextNode.ACenter,
@@ -1041,6 +1076,19 @@ class MinimapSystem:
             blip.setBin("fixed", 69)
             blip.setColorScale(*REPAIR_BLIP_RGBA)
             self._pause_repair_blips.append(blip)
+
+        # Pause-map landmark diamonds (click → GPS).
+        self._pause_landmark_blips: list[NodePath] = []
+        from city.landmarks import landmark_sites
+
+        for lm in landmark_sites():
+            blip = _make_landmark_blip(LANDMARK_PAUSE_R)
+            blip.reparentTo(self._pause_root)
+            u, v = self._world_to_pause_uv(lm.gps_x, lm.gps_y)
+            blip.setPos(u, 0.0, v)
+            blip.setBin("fixed", 69)
+            blip.setColorScale(*LANDMARK_BLIP_RGBA)
+            self._pause_landmark_blips.append(blip)
 
     def _world_to_pause_uv(self, wx: float, wy: float) -> tuple[float, float]:
         """Map world XY → pause-card local XZ (aspect2d card space)."""
@@ -1134,7 +1182,13 @@ class MinimapSystem:
         if hit is None:
             return True  # consumed (clicked dimmer / bezel, not world)
         wx, wy = hit
-        # Prefer snapping onto a repair / gas station icon when close.
+        # Prefer landmark POIs, then repair / gas stations, else free GPS.
+        from city.landmarks import landmark_at_world
+
+        lm = landmark_at_world(wx, wy, radius=LANDMARK_CLICK_SNAP_U)
+        if lm is not None:
+            self.set_waypoint(lm.gps_x, lm.gps_y, landmark=lm)
+            return True
         system = getattr(self.app, "_repair_stations", None)
         if system is not None:
             station = system.station_at_world(wx, wy, radius=REPAIR_CLICK_SNAP_U)
@@ -1168,7 +1222,13 @@ class MinimapSystem:
             lx,
             lz,
         )
-        self.set_waypoint(wx, wy)
+        from city.landmarks import landmark_at_world
+
+        lm = landmark_at_world(wx, wy, radius=LANDMARK_CLICK_SNAP_U * 0.45)
+        if lm is not None:
+            self.set_waypoint(lm.gps_x, lm.gps_y, landmark=lm)
+        else:
+            self.set_waypoint(wx, wy)
         return True
 
     def _minimap_to_world(
@@ -1213,15 +1273,23 @@ class MinimapSystem:
             self.graph = graph
             self.gps.graph = graph
 
-    def set_waypoint(self, x: float, y: float) -> None:
+    def set_waypoint(self, x: float, y: float, landmark=None) -> None:
         self._ensure_graph()
         if not self.gps.set_destination(x, y):
             return
+        self._gps_landmark_key = None if landmark is None else landmark.key
+        landmarks = getattr(self.app, "_landmarks", None)
+        if landmarks is not None:
+            landmarks.set_active(landmark)
         self._compute_route()
         self._refresh_pause_markers()
 
     def clear_waypoint(self) -> None:
         self.gps.clear()
+        self._gps_landmark_key = None
+        landmarks = getattr(self.app, "_landmarks", None)
+        if landmarks is not None:
+            landmarks.clear_active()
         self._gps_mesh_pts = []
         self._rebuild_gps_mesh([])
         self._wp_blip.hide()
@@ -1410,6 +1478,7 @@ class MinimapSystem:
             self._police_blips[i].hide()
 
         self._update_repair_blips(px, py, heading)
+        self._update_landmark_blips(px, py, heading)
 
         # Waypoint — pulsing ring; clamp to bezel rim when off-radar.
         if self.gps.waypoint is None:
@@ -1490,14 +1559,62 @@ class MinimapSystem:
                 blip.setScale(1.0)
             blip.show()
 
+    def _update_landmark_blips(
+        self, px: float, py: float, heading: float
+    ) -> None:
+        sites = getattr(self, "_landmark_sites", ()) or ()
+        blips = getattr(self, "_landmark_blips", []) or []
+        rim = MINIMAP_HALF - LANDMARK_BLIP_R
+        for i, blip in enumerate(blips):
+            if i >= len(sites):
+                blip.hide()
+                continue
+            lm = sites[i]
+            bx, bz, dist = self._world_to_minimap(
+                px, py, heading, lm.gps_x, lm.gps_y
+            )
+            if dist > LANDMARK_RADAR_RANGE:
+                blip.hide()
+                continue
+            r = math.hypot(bx, bz)
+            if r > rim:
+                if r > 1e-6:
+                    bx *= rim / r
+                    bz *= rim / r
+                else:
+                    blip.hide()
+                    continue
+            blip.setPos(bx, 0.0, bz)
+            blip.setColorScale(*LANDMARK_BLIP_RGBA)
+            blip.show()
+
+    def _gps_landmark_title(self) -> str | None:
+        key = self._gps_landmark_key
+        if not key:
+            return None
+        for lm in getattr(self, "_landmark_sites", ()) or ():
+            if lm.key == key:
+                return lm.title
+        return None
+
     def _update_gps(
         self, px: float, py: float, heading: float, dt: float
     ) -> None:
         if self.gps.waypoint is None:
             return
         wx, wy = self.gps.waypoint
-        if math.hypot(wx - px, wy - py) <= ARRIVE_DIST:
+        # Landmark arrivals use the catalog radius when GPS targets a POI.
+        arrive_r = ARRIVE_DIST
+        title = self._gps_landmark_title()
+        if self._gps_landmark_key:
+            for lm in getattr(self, "_landmark_sites", ()) or ():
+                if lm.key == self._gps_landmark_key:
+                    arrive_r = max(ARRIVE_DIST, lm.arrive_r * 0.85)
+                    break
+        if math.hypot(wx - px, wy - py) <= arrive_r:
+            label = f"ARRIVED: {title.upper()}" if title else "ARRIVED AT DESTINATION"
             self.clear_waypoint()
+            self._arrive_text.setText(label)
             self._arrive_flash_t = ARRIVE_FLASH
             self._arrive_text.show()
             return
@@ -1529,6 +1646,7 @@ class MinimapSystem:
 
         # Always show guidance while a destination is set — even before the
         # first turn, or if the route is still computing.
+        dest_title = self._gps_landmark_title()
         info = self.gps.next_turn(px, py, heading)
         if info is None:
             trip = _format_trip(
@@ -1536,7 +1654,10 @@ class MinimapSystem:
                     self.gps.waypoint[0] - px, self.gps.waypoint[1] - py
                 )
             )
-            icon, main, sub = "↑", "HEAD TO DESTINATION", ""
+            if dest_title:
+                icon, main, sub = "◆", f"GPS → {dest_title.upper()}", ""
+            else:
+                icon, main, sub = "↑", "HEAD TO DESTINATION", ""
             dist = math.hypot(
                 self.gps.waypoint[0] - px, self.gps.waypoint[1] - py
             )
@@ -1551,13 +1672,13 @@ class MinimapSystem:
                     street = ""
             if verb == "ARRIVE":
                 main = f"{_format_dist(dist)}"
-                sub = "DESTINATION"
+                sub = dest_title.upper() if dest_title else "DESTINATION"
             elif street:
                 main = f"{verb}  {_format_dist(dist)}"
                 sub = f"ONTO {street.upper()}"
             else:
                 main = f"{verb}  {_format_dist(dist)}"
-                sub = ""
+                sub = dest_title.upper() if dest_title else ""
             trip = _format_trip(self.gps.remaining_trip(px, py))
 
         near = dist <= TURN_HIGHLIGHT_DIST

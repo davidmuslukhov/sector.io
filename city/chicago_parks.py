@@ -977,6 +977,41 @@ def _brick_pavilion(bins: _SectorBins, cx: float, cy: float, sx: float, sy: floa
     roof.setMaterial(rgba_material((0.25, 0.22, 0.20, 1.0)), 1)
 
 
+def _soldier_field(bins: _SectorBins, cx: float, cy: float) -> None:
+    """Soldier Field — colonnade horseshoe + turf bowl in south Grant Park."""
+    parent = bins.day_np(cx, cy)
+    bulbs, _pools = bins.night_bins(cx, cy)
+    stone = rgba_material(LIMESTONE, shininess=16.0)
+    turf = rgba_material(TURF_FAIRWAY, shininess=8.0)
+    # Playing field.
+    field = box_instance(parent, 2.4, 4.2, 0.04, top=True, bottom=False)
+    field.setPos(cx, cy, FIELD_Z)
+    field.setMaterial(turf, 1)
+    # Horseshoe bowl — open north toward the fountain.
+    _box(parent, cx - 1.55, cy, 0.35, 4.0, 0.55, stone)
+    _box(parent, cx + 1.55, cy, 0.35, 4.0, 0.55, stone)
+    _box(parent, cx, cy - 2.15, 3.4, 0.4, 0.65, stone)
+    # Classical colonnade columns along the east/west rims.
+    for side in (-1.55, 1.55):
+        for i in range(7):
+            ty = cy - 1.6 + i * 0.55
+            col = z_cylinder_instance(parent, 0.07, 0.75, segments=8)
+            col.setPos(cx + side, ty, 0.38)
+            col.setMaterial(stone, 1)
+    # Modern glass bowl lip (south).
+    glass = rgba_material(GLASS_GREEN, shininess=40.0)
+    lip = box_instance(parent, 3.0, 0.35, 0.35)
+    lip.setPos(cx, cy - 2.35, 0.85)
+    lip.setMaterial(glass, 1)
+    lip.setTransparency(TransparencyAttrib.MAlpha)
+    lip.setColor(*GLASS_GREEN)
+    for ox in (-1.2, 0.0, 1.2):
+        lamp = box_instance(bulbs, 0.22, 0.22, 0.08)
+        lamp.setPos(cx + ox, cy + 1.5, 0.75)
+        lamp.setMaterial(_emissive((0.95, 0.96, 0.9)), 1)
+    register_building(cx, cy, 1.8, 2.3, 0.0)
+
+
 def _boat_house(bins: _SectorBins, cx: float, cy: float) -> None:
     parent = bins.day_np(cx, cy)
     stone = rgba_material(LIMESTONE, shininess=14.0)
@@ -1008,6 +1043,7 @@ def _build_grant(bins: _SectorBins) -> None:
     _buckingham_fountain(bins, 11.5, -21.1)
     _cloud_gate(bins, 10.5, 6.5)
     _pritzker_pavilion(bins, 12.2, 5.0)
+    _soldier_field(bins, 12.0, -55.0)
     _path_lamps(bins, x0, y0, x1, y1, spacing=4.0)
     _diamond(bins, 9.5, -35.0, 0.7, 15.0)
     _court(bins, 13.0, -8.0)
