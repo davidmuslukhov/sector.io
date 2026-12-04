@@ -75,6 +75,12 @@ CTA_VIEW_MIN = 70.0
 CTA_MAX_TILES = 8
 # Hide / skip placing train meshes beyond this look-at radius (sim still ticks).
 CTA_TRAIN_HIDE_DIST = 110.0
+# Headway order rarely changes — re-sort lines at this rate.
+CTA_SORT_HZ = 5.0
+CTA_SORT_INTERVAL = 1.0 / CTA_SORT_HZ
+# Place visible car meshes when arc advanced or this interval elapses.
+CTA_PLACE_EPS = 0.02
+CTA_PLACE_INTERVAL = 0.05
 
 # Downtown Loop rectangle (exact corridors).
 LOOP_WELLS = -10.55
@@ -891,6 +897,8 @@ class CtaTrain:
     stations: list[tuple[float, float]] = field(default_factory=list)
     _last_station: tuple[float, float] | None = None
     _culled: bool = False
+    _place_dist: float = -1e9
+    _place_age: float = 1e9
 
     def car_spacing(self) -> float:
         return CAR_LEN + CAR_GAP
@@ -912,14 +920,20 @@ class CtaTrainController:
         # Look-at + hide radius² — CityApp refreshes these from road LOD.
         self.view_xy = (0.0, 0.0)
         self.view_r2 = CTA_TRAIN_HIDE_DIST * CTA_TRAIN_HIDE_DIST
+        self._sort_accum = CTA_SORT_INTERVAL
 
     def update_cta_trains(self, task):
         """Panda taskMgr entry — ``update_cta_trains``."""
         from panda3d.core import ClockObject
 
         dt = min(0.05, ClockObject.getGlobalClock().getDt())
+        self._sort_accum += dt
+        do_sort = self._sort_accum >= CTA_SORT_INTERVAL
+        if do_sort:
+            self._sort_accum = 0.0
         for _line, group in self._by_line.items():
-            group.sort(key=lambda t: t.dist)
+            if do_sort:
+                group.sort(key=lambda t: t.dist)
             n = len(group)
             for i, train in enumerate(group):
                 ahead = group[(i + 1) % n] if n > 1 else None
@@ -950,13 +964,30 @@ class CtaTrainController:
                 if not car.isHidden():
                     car.hide()
 
+    def _maybe_place_cars(self, train: CtaTrain, dt: float, *, force: bool = False) -> None:
+        """Place meshes at most ~20 Hz; skip dwell re-place when arc unchanged."""
+        train._place_age += dt
+        if not force and train._place_age < CTA_PLACE_INTERVAL:
+            return
+        moved = abs(train.dist - train._place_dist)
+        # Wrap-aware: treat large jumps as movement too.
+        if moved > train.path_len * 0.5:
+            moved = train.path_len - moved
+        train._place_age = 0.0
+        # Uncull / first place always; otherwise require arc motion (dwell stays put).
+        if not force and moved < CTA_PLACE_EPS and train._place_dist > -1e8:
+            return
+        self._place_cars(train)
+        train._place_dist = train.dist
+
     def _step_train(self, train: CtaTrain, dt: float, ahead: CtaTrain | None) -> None:
         if train.dwell > 0.0:
             train.dwell = max(0.0, train.dwell - dt)
             x, y, _z, _h = _sample_polyline(train.path, train.dist)
             if self._train_in_view(train, x, y):
+                was_culled = train._culled
                 self._set_train_culled(train, False)
-                self._place_cars(train)
+                self._maybe_place_cars(train, dt, force=was_culled)
             else:
                 self._set_train_culled(train, True)
             return
@@ -978,8 +1009,9 @@ class CtaTrainController:
                     train._last_station = key
                     train.dwell = DWELL_SEC
                     if self._train_in_view(train, x, y):
+                        was_culled = train._culled
                         self._set_train_culled(train, False)
-                        self._place_cars(train)
+                        self._maybe_place_cars(train, dt, force=was_culled)
                     else:
                         self._set_train_culled(train, True)
                     return
@@ -994,8 +1026,9 @@ class CtaTrainController:
         # Re-sample lead after advance for culling (cheap vs placing every car).
         x, y, _z2, _h2 = _sample_polyline(train.path, train.dist)
         if self._train_in_view(train, x, y):
+            was_culled = train._culled
             self._set_train_culled(train, False)
-            self._place_cars(train)
+            self._maybe_place_cars(train, dt, force=was_culled)
         else:
             self._set_train_culled(train, True)
 

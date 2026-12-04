@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import random
 import sys
@@ -35,6 +36,7 @@ from city.daycycle import SUNRISE_SECONDS, DayNightCycle
 from city.downtown_highrises import build_downtown_highrises
 from city.minimap import MinimapSystem
 from city.police import PolicePursuitManager
+from city.chicago_street_names import highway_label
 from city.districts import (
     CITY_CENTRE_BLOCKS,
     DISTRICT_DEFS as _DISTRICT_DEFS_RAW,
@@ -449,6 +451,8 @@ class CityApp(ShowBase):
                 continue
             width = float(arterial.get("width", highway_width))
             zc = road_z + float(arterial.get("z_offset", 0.0))
+            name = str(arterial.get("name", ""))
+            title = highway_label(name, HIGHWAY_LABELS)
             if layer == "minor":
                 for i in range(len(pts) - 1):
                     x0 = float(pts[i][0])
@@ -474,6 +478,19 @@ class CityApp(ShowBase):
                             continue
                         _bin_minor_seg(x0, y0, x1, y1, width, zc)
                         add_drive_seg(x0, y0, x1, y1, width)
+                if title:
+                    half_w = width * 0.5
+                    for i in range(len(pts) - 1):
+                        self._named_roads.append(
+                            (
+                                title,
+                                float(pts[i][0]),
+                                float(pts[i][1]),
+                                float(pts[i + 1][0]),
+                                float(pts[i + 1][1]),
+                                half_w,
+                            )
+                        )
                 continue
             for i in range(len(pts) - 1):
                 x0, y0 = pts[i]
@@ -482,9 +499,6 @@ class CityApp(ShowBase):
                     (float(x0), float(y0), float(x1), float(y1), width, zc)
                 )
                 add_drive_seg(float(x0), float(y0), float(x1), float(y1), width)
-            name = str(arterial.get("name", ""))
-            base = name.rsplit("_", 1)[0] if name[-1:].isdigit() else name
-            title = HIGHWAY_LABELS.get(name) or HIGHWAY_LABELS.get(base) or ""
             if title:
                 half_w = width * 0.5
                 for i in range(len(pts) - 1):
@@ -595,13 +609,8 @@ class CityApp(ShowBase):
                         route_width,
                     )
 
-            base_name = (
-                name.rsplit("_", 1)[0]
-                if name[:1].isalpha() and name[-1:].isdigit()
-                else name
-            )
-            title = HIGHWAY_LABELS.get(name) or HIGHWAY_LABELS.get(base_name)
-            if title is None:
+            title = highway_label(name, HIGHWAY_LABELS)
+            if not title:
                 title = name.replace("_", " ").title()
             if title:
                 half_w = route_width * 0.5
@@ -1726,11 +1735,14 @@ class CityApp(ShowBase):
     def _update_road_lod(self, look_x: float, look_y: float) -> None:
         """Show only nearby minor tiles + a handful of road labels."""
         dist = self.distance
+        # Coarser buckets in car mode — chase look moves continuously.
+        look_cell = 16.0 if self._car_mode else 8.0
+        dist_cell = 24.0 if self._car_mode else 12.0
         # Skip work when the camera hasn't moved enough to change LOD.
         lod_key = (
-            int(look_x // 8.0),
-            int(look_y // 8.0),
-            int(dist // 12.0),
+            int(look_x // look_cell),
+            int(look_y // look_cell),
+            int(dist // dist_cell),
             bool(self._car_mode),
         )
         if lod_key == getattr(self, "_lod_key", None):
@@ -1775,6 +1787,49 @@ class CityApp(ShowBase):
                 elif not near and not node.isHidden():
                     node.hide()
 
+        def _show_capped_tiles(
+            tiles,
+            *,
+            hide_dist: float,
+            radius: float,
+            max_tiles: int,
+            hidden_attr: str,
+        ) -> None:
+            """Nearest-N within radius; partial select when cap is small."""
+            if not tiles:
+                return
+            if dist >= hide_dist and not self._car_mode:
+                if not getattr(self, hidden_attr, False):
+                    for _cx, _cy, node in tiles:
+                        if not node.isHidden():
+                            node.hide()
+                    setattr(self, hidden_attr, True)
+                return
+            setattr(self, hidden_attr, False)
+            r2 = radius * radius
+            scored: list[tuple[float, object]] = []
+            for cx, cy, node in tiles:
+                dx = cx - look_x
+                dy = cy - look_y
+                d2 = dx * dx + dy * dy
+                if d2 <= r2:
+                    scored.append((d2, node))
+                elif not node.isHidden():
+                    node.hide()
+            if not scored:
+                return
+            if len(scored) > max_tiles:
+                nearest = heapq.nsmallest(max_tiles, scored, key=lambda item: item[0])
+                keep = {id(node) for _d2, node in nearest}
+            else:
+                keep = {id(node) for _d2, node in scored}
+            for _d2, node in scored:
+                if id(node) in keep:
+                    if node.isHidden():
+                        node.show()
+                elif not node.isHidden():
+                    node.hide()
+
         # ---- Minor street tiles ----
         _show_nearby_tiles(
             getattr(self, "_minor_tiles", None) or [],
@@ -1800,30 +1855,15 @@ class CityApp(ShowBase):
             cta_ctrl.view_xy = (look_x, look_y)
             cta_ctrl.view_r2 = train_r * train_r
         if cta_tiles:
-            if dist >= CTA_HIDE_DIST and not self._car_mode:
-                if not getattr(self, "_cta_tiles_hidden", False):
-                    for _cx, _cy, node in cta_tiles:
-                        if not node.isHidden():
-                            node.hide()
-                    self._cta_tiles_hidden = True
-            else:
-                self._cta_tiles_hidden = False
-                radius = max(CTA_VIEW_MIN, dist * CTA_VIEW_FACTOR) + CTA_SECTOR_SIZE * 0.4
-                r2 = radius * radius
-                ranked: list[tuple[float, object]] = []
-                for cx, cy, node in cta_tiles:
-                    dx = cx - look_x
-                    dy = cy - look_y
-                    d2 = dx * dx + dy * dy
-                    ranked.append((d2, node))
-                ranked.sort(key=lambda item: item[0])
-                cta_cap = 5 if self._car_mode else CTA_MAX_TILES
-                for i, (d2, node) in enumerate(ranked):
-                    near = d2 <= r2 and i < cta_cap
-                    if near and node.isHidden():
-                        node.show()
-                    elif not near and not node.isHidden():
-                        node.hide()
+            cta_cap = 5 if self._car_mode else CTA_MAX_TILES
+            cta_radius = max(CTA_VIEW_MIN, dist * CTA_VIEW_FACTOR) + CTA_SECTOR_SIZE * 0.4
+            _show_capped_tiles(
+                cta_tiles,
+                hide_dist=CTA_HIDE_DIST,
+                radius=cta_radius,
+                max_tiles=cta_cap,
+                hidden_attr="_cta_tiles_hidden",
+            )
         # ---- Airports (hide in overview; show only when look-point is near) ----
         airport_tiles = getattr(self, "_airport_tiles", None) or []
         if airport_tiles:
@@ -1849,33 +1889,15 @@ class CityApp(ShowBase):
         # ---- Civic parks (1-mile flattenStrong sectors) ----
         park_tiles = getattr(self, "_park_tiles", None) or []
         if park_tiles:
-            if dist >= _PARK_HIDE_DIST and not self._car_mode:
-                if not getattr(self, "_park_tiles_hidden", False):
-                    for _cx, _cy, node in park_tiles:
-                        if not node.isHidden():
-                            node.hide()
-                    self._park_tiles_hidden = True
-            else:
-                self._park_tiles_hidden = False
-                radius = max(PARKS_VIEW_MIN, dist * PARKS_VIEW_FACTOR) + SECTOR_SIZE * 0.45
-                r2 = radius * radius
-                park_cap = 4 if self._car_mode else _PARK_MAX_TILES
-                scored_p: list[tuple[float, object]] = []
-                for cx, cy, node in park_tiles:
-                    dx = cx - look_x
-                    dy = cy - look_y
-                    d2 = dx * dx + dy * dy
-                    if d2 <= r2:
-                        scored_p.append((d2, node))
-                    elif not node.isHidden():
-                        node.hide()
-                scored_p.sort(key=lambda item: item[0])
-                for i, (_d2, node) in enumerate(scored_p):
-                    if i < park_cap:
-                        if node.isHidden():
-                            node.show()
-                    elif not node.isHidden():
-                        node.hide()
+            park_cap = 4 if self._car_mode else _PARK_MAX_TILES
+            park_radius = max(PARKS_VIEW_MIN, dist * PARKS_VIEW_FACTOR) + SECTOR_SIZE * 0.45
+            _show_capped_tiles(
+                park_tiles,
+                hide_dist=_PARK_HIDE_DIST,
+                radius=park_radius,
+                max_tiles=park_cap,
+                hidden_attr="_park_tiles_hidden",
+            )
 
         # ---- Residential mile-sectors (flattened GeomNodes; cap count) ----
         housing_tiles = getattr(self, "_housing_tiles", None) or []
@@ -1886,28 +1908,37 @@ class CityApp(ShowBase):
                         node.hide()
                 self._housing_tiles_hidden = True
         else:
-            self._housing_tiles_hidden = False
             radius = max(HOUSING_VIEW_MIN, dist * HOUSING_VIEW_FACTOR) + SECTOR_SIZE * 0.35
             # Time-sliced suburb bake (prefetch); never blocks a full sector/frame.
             ensure_housing_sectors(look_x, look_y, radius, housing_tiles)
-            r2 = radius * radius
             housing_cap = 3 if self._car_mode else _HOUSING_MAX_TILES
-            scored: list[tuple[float, object]] = []
+            # Cap select only — overview hide already handled above so
+            # _show_capped_tiles won't flip the hidden flag incorrectly.
+            self._housing_tiles_hidden = False
+            r2 = radius * radius
+            scored_h: list[tuple[float, object]] = []
             for cx, cy, node in housing_tiles:
                 dx = cx - look_x
                 dy = cy - look_y
                 d2 = dx * dx + dy * dy
                 if d2 <= r2:
-                    scored.append((d2, node))
+                    scored_h.append((d2, node))
                 elif not node.isHidden():
                     node.hide()
-            scored.sort(key=lambda item: item[0])
-            for i, (_d2, node) in enumerate(scored):
-                if i < housing_cap:
-                    if node.isHidden():
-                        node.show()
-                elif not node.isHidden():
-                    node.hide()
+            if scored_h:
+                if len(scored_h) > housing_cap:
+                    nearest_h = heapq.nsmallest(
+                        housing_cap, scored_h, key=lambda item: item[0]
+                    )
+                    keep_h = {id(node) for _d2, node in nearest_h}
+                else:
+                    keep_h = {id(node) for _d2, node in scored_h}
+                for _d2, node in scored_h:
+                    if id(node) in keep_h:
+                        if node.isHidden():
+                            node.show()
+                    elif not node.isHidden():
+                        node.hide()
         # ---- Street-light mile-sectors (poles always; bulbs/pools when lit) ----
         def _lod_light_tiles(
             tiles,
@@ -1925,25 +1956,14 @@ class CityApp(ShowBase):
                             node.hide()
                     setattr(self, hidden_attr, True)
                 return
-            setattr(self, hidden_attr, False)
-            radius = max(LIGHTS_VIEW_MIN, dist * LIGHTS_VIEW_FACTOR) + SECTOR_SIZE * 0.25
-            r2 = radius * radius
-            scored: list[tuple[float, object]] = []
-            for cx, cy, node in tiles:
-                dx = cx - look_x
-                dy = cy - look_y
-                d2 = dx * dx + dy * dy
-                if d2 <= r2:
-                    scored.append((d2, node))
-                elif not node.isHidden():
-                    node.hide()
-            scored.sort(key=lambda item: item[0])
-            for i, (_d2, node) in enumerate(scored):
-                if i < max_tiles:
-                    if node.isHidden():
-                        node.show()
-                elif not node.isHidden():
-                    node.hide()
+            light_radius = max(LIGHTS_VIEW_MIN, dist * LIGHTS_VIEW_FACTOR) + SECTOR_SIZE * 0.25
+            _show_capped_tiles(
+                tiles,
+                hide_dist=_LIGHTS_HIDE_DIST,
+                radius=light_radius,
+                max_tiles=max_tiles,
+                hidden_attr=hidden_attr,
+            )
 
         lit = getattr(self, "_street_lights_on", False)
         pool_cap = 1 if self._car_mode else _LIGHTS_MAX_POOL_TILES
@@ -1992,8 +2012,13 @@ class CityApp(ShowBase):
                 dx = lx - look_x
                 dy = ly - look_y
                 scored.append((dx * dx + dy * dy, label))
-            scored.sort(key=lambda item: item[0])
-            visible = {id(item[1]) for item in scored[:_LABEL_MAX_VISIBLE]}
+            if len(scored) > _LABEL_MAX_VISIBLE:
+                nearest = heapq.nsmallest(
+                    _LABEL_MAX_VISIBLE, scored, key=lambda item: item[0]
+                )
+            else:
+                nearest = scored
+            visible = {id(item[1]) for item in nearest}
             ref = max(self._label_ref_distance, 1e-6)
             zoom = dist / ref
             scale = self._label_base_scale * zoom

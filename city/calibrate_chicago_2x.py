@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+from city.chicago_street_names import ew_street_at, ns_street_at
 from city.geo import CLEARANCE_VOIDS, MIDWAY_VOID, OHARE_VOID
 
 OUT = Path(__file__).resolve().parent / "data" / "city.yaml"
@@ -810,10 +811,20 @@ def _suburban_orientation(mx: int, my: int) -> str:
     return "ns" if (mx + my) % 2 == 0 else "ew"
 
 
+def _unique_highway_key(highways: dict, base: str) -> str:
+    """Return ``base`` or ``base_N`` so void-clipped spines keep one street name."""
+    if base not in highways:
+        return base
+    i = 1
+    while f"{base}_{i}" in highways:
+        i += 1
+    return f"{base}_{i}"
+
+
 def _build_minor_grid(
     highways: dict, reserved_x: set[float], reserved_y: set[float]
 ) -> None:
-    """1/8-mile minor residential streets (batched as layer=minor)."""
+    """1/8-mile minor residential streets named on the Chicago address grid."""
     w, z = MINOR_WIDTH, MINOR_Z
     voids = PARK_AND_AIRPORT_VOIDS
     xs: list[float] = []
@@ -827,17 +838,17 @@ def _build_minor_grid(
         ys.append(_r(xv))
         xv += BLOCK_100
 
-    ns_n = 0
     for x in xs:
         if x in reserved_x:
             continue
+        slug, _label = ns_street_at(x)
         # Urban orthogonal core: east of Harlem and south of Howard.
         urban = x >= X_WEST_CITY
         if urban:
-            for i, (a, b) in enumerate(_clip_ns(x, GRID_Y0, min(GRID_Y1, Y_NORTH_CITY), voids)):
+            for a, b in _clip_ns(x, GRID_Y0, min(GRID_Y1, Y_NORTH_CITY), voids):
                 _add_ns(
                     highways,
-                    f"mns_{ns_n}",
+                    _unique_highway_key(highways, slug),
                     x,
                     a,
                     b,
@@ -846,7 +857,6 @@ def _build_minor_grid(
                     z_offset=z,
                     layer="minor",
                 )
-                ns_n += 1
             # North of Howard: suburban orientation by mile section.
             if GRID_Y1 > Y_NORTH_CITY:
                 for my_y0 in _frange(Y_NORTH_CITY, GRID_Y1, UNITS_PER_MILE):
@@ -855,10 +865,10 @@ def _build_minor_grid(
                     my = _mile_index(my_y0)
                     if _suburban_orientation(mx, my) != "ns":
                         continue
-                    for i, (a, b) in enumerate(_clip_ns(x, my_y0, my_y1, voids)):
+                    for a, b in _clip_ns(x, my_y0, my_y1, voids):
                         _add_ns(
                             highways,
-                            f"mns_{ns_n}",
+                            _unique_highway_key(highways, slug),
                             x,
                             a,
                             b,
@@ -867,7 +877,6 @@ def _build_minor_grid(
                             z_offset=z,
                             layer="minor",
                         )
-                        ns_n += 1
         else:
             # West of Harlem: suburban orientation by mile section.
             for my_y0 in _frange(GRID_Y0, GRID_Y1, UNITS_PER_MILE):
@@ -878,10 +887,10 @@ def _build_minor_grid(
                     continue
                 y_lo = max(my_y0, GRID_Y0)
                 y_hi = min(my_y1, GRID_Y1)
-                for i, (a, b) in enumerate(_clip_ns(x, y_lo, y_hi, voids)):
+                for a, b in _clip_ns(x, y_lo, y_hi, voids):
                     _add_ns(
                         highways,
-                        f"mns_{ns_n}",
+                        _unique_highway_key(highways, slug),
                         x,
                         a,
                         b,
@@ -890,20 +899,17 @@ def _build_minor_grid(
                         z_offset=z,
                         layer="minor",
                     )
-                    ns_n += 1
 
-    ew_n = 0
     for y in ys:
         if y in reserved_y:
             continue
+        slug, _label = ew_street_at(y)
         # Urban: south of Howard, east of Harlem — full EW minors.
         if y <= Y_NORTH_CITY:
-            for i, (a, b) in enumerate(
-                _clip_ew(y, max(GRID_X0, X_WEST_CITY), GRID_X1, voids)
-            ):
+            for a, b in _clip_ew(y, max(GRID_X0, X_WEST_CITY), GRID_X1, voids):
                 _add_ew(
                     highways,
-                    f"mew_{ew_n}",
+                    _unique_highway_key(highways, slug),
                     y,
                     a,
                     b,
@@ -912,7 +918,6 @@ def _build_minor_grid(
                     z_offset=z,
                     layer="minor",
                 )
-                ew_n += 1
             # West of Harlem at this Y: suburban orientation.
             if GRID_X0 < X_WEST_CITY:
                 for mx_x0 in _frange(GRID_X0, X_WEST_CITY, UNITS_PER_MILE):
@@ -921,10 +926,10 @@ def _build_minor_grid(
                     my = _mile_index(y)
                     if _suburban_orientation(mx, my) != "ew":
                         continue
-                    for i, (a, b) in enumerate(_clip_ew(y, mx_x0, mx_x1, voids)):
+                    for a, b in _clip_ew(y, mx_x0, mx_x1, voids):
                         _add_ew(
                             highways,
-                            f"mew_{ew_n}",
+                            _unique_highway_key(highways, slug),
                             y,
                             a,
                             b,
@@ -933,7 +938,6 @@ def _build_minor_grid(
                             z_offset=z,
                             layer="minor",
                         )
-                        ew_n += 1
         else:
             # North of Howard: suburban EW by mile section across full grid X.
             for mx_x0 in _frange(GRID_X0, GRID_X1, UNITS_PER_MILE):
@@ -942,10 +946,10 @@ def _build_minor_grid(
                 my = _mile_index(y)
                 if _suburban_orientation(mx, my) != "ew":
                     continue
-                for i, (a, b) in enumerate(_clip_ew(y, mx_x0, mx_x1, voids)):
+                for a, b in _clip_ew(y, mx_x0, mx_x1, voids):
                     _add_ew(
                         highways,
-                        f"mew_{ew_n}",
+                        _unique_highway_key(highways, slug),
                         y,
                         a,
                         b,
@@ -954,7 +958,6 @@ def _build_minor_grid(
                         z_offset=z,
                         layer="minor",
                     )
-                    ew_n += 1
 
 
 def _frange(start: float, stop: float, step: float) -> list[float]:

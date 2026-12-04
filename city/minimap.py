@@ -69,11 +69,15 @@ LENS_ZOOM_IN = 24.0
 LENS_ZOOM_OUT = 48.0
 ZOOM_SPEED_LO = 4.0   # world units / s — city crawl
 ZOOM_SPEED_HI = 28.0  # expressway pace
+# Blips / GPS / turn banner — cam + north pip stay every frame.
+OVERLAY_HZ = 15.0
+OVERLAY_INTERVAL = 1.0 / OVERLAY_HZ
 
 # Radar colours
 BG_ASPHALT = (0.11, 0.12, 0.15, 1.0)
 ROAD_MAJOR = (0.58, 0.61, 0.66, 1.0)
 ROAD_MINOR = (0.26, 0.28, 0.32, 1.0)
+ROAD_LOCAL = (0.18, 0.19, 0.22, 1.0)
 PARK_GREEN = (0.18, 0.42, 0.28, 1.0)
 RUNWAY_DARK = (0.16, 0.17, 0.19, 1.0)
 # High-contrast Google-Maps-style gold ribbon (reads on grey roads + green parks).
@@ -590,6 +594,7 @@ class MinimapSystem:
         self._pulse_t = 0.0
         self._turn_banner_text = ""
         self._gps_landmark_key: str | None = None
+        self._overlay_accum = OVERLAY_INTERVAL
 
         self.graph: TrafficLanesGraph | None = getattr(
             app, "_traffic_lanes_graph", None
@@ -686,12 +691,13 @@ class MinimapSystem:
             )
             self._paint_map_geom(runways, RUNWAY_DARK)
 
-        # Road ribbons by layer
+        # Road ribbons by layer (local under collectors under arterials).
         major_segs: list[tuple[float, float, float, float, float, float]] = []
-        minor_segs: list[tuple[float, float, float, float, float, float]] = []
+        collector_segs: list[tuple[float, float, float, float, float, float]] = []
+        local_segs: list[tuple[float, float, float, float, float, float]] = []
         for arterial in self.arterials:
             layer = str(arterial.get("layer", "arterial"))
-            if layer not in ("arterial", "collector", "expressway"):
+            if layer not in ("arterial", "collector", "expressway", "minor"):
                 continue
             pts = list(arterial.get("points") or ())
             if len(pts) < 2:
@@ -702,9 +708,12 @@ class MinimapSystem:
             elif layer == "arterial":
                 width = 0.38
                 bucket = major_segs
-            else:
+            elif layer == "collector":
                 width = 0.22
-                bucket = minor_segs
+                bucket = collector_segs
+            else:
+                width = 0.12
+                bucket = local_segs
             for i in range(len(pts) - 1):
                 bucket.append(
                     (
@@ -716,21 +725,30 @@ class MinimapSystem:
                         0.03,
                     )
                 )
-        if minor_segs:
-            # Batched in chunks to keep Geom size sane.
-            chunk = 4000
-            for i in range(0, len(minor_segs), chunk):
+        chunk = 4000
+        if local_segs:
+            for i in range(0, len(local_segs), chunk):
                 node = root.attachNewNode(
                     make_flat_deck_batch(
-                        minor_segs[i : i + chunk],
+                        local_segs[i : i + chunk],
                         0.02,
-                        name=f"radar_minor_{i}",
+                        name=f"radar_local_{i}",
+                        top_only=True,
+                    )
+                )
+                self._paint_map_geom(node, ROAD_LOCAL)
+        if collector_segs:
+            for i in range(0, len(collector_segs), chunk):
+                node = root.attachNewNode(
+                    make_flat_deck_batch(
+                        collector_segs[i : i + chunk],
+                        0.02,
+                        name=f"radar_collector_{i}",
                         top_only=True,
                     )
                 )
                 self._paint_map_geom(node, ROAD_MINOR)
         if major_segs:
-            chunk = 4000
             for i in range(0, len(major_segs), chunk):
                 node = root.attachNewNode(
                     make_flat_deck_batch(
@@ -1411,11 +1429,15 @@ class MinimapSystem:
         nr = MINIMAP_HALF + 0.012
         self._north_pip_root.setPos(nr * math.cos(n_ang), 0.0, nr * math.sin(n_ang))
 
-        self._update_blips(px, py, heading, dt)
-        self._update_gps(px, py, heading, dt)
-        self._update_turn_banner(px, py, heading)
-        if self.paused:
-            self._refresh_pause_markers()
+        self._overlay_accum += dt
+        if self._overlay_accum >= OVERLAY_INTERVAL:
+            overlay_dt = self._overlay_accum
+            self._overlay_accum = 0.0
+            self._update_blips(px, py, heading, overlay_dt)
+            self._update_gps(px, py, heading, overlay_dt)
+            self._update_turn_banner(px, py, heading)
+            if self.paused:
+                self._refresh_pause_markers()
 
         if self._arrive_flash_t > 0.0:
             self._arrive_flash_t -= dt

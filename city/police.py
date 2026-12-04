@@ -69,6 +69,9 @@ ATTACK_COOLDOWN = 7.0
 DAMAGE_PER_HIT = 20
 MAX_HEALTH = 100
 PURSUIT_INDICATOR_DIST = 15.0
+# Far cruisers: full steer / whiskers / static SAT at this rate (near = every frame).
+FAR_AI_HZ = 15.0
+FAR_AI_INTERVAL = 1.0 / FAR_AI_HZ
 STROBE_INTERVAL = 0.18
 SHAKE_DURATION = 0.22
 PREDICT_LEAD = 1.2
@@ -426,6 +429,7 @@ class PoliceCruiser:
         self._reverse_t = 0.0
         self._stuck_t = 0.0
         self._stuck_origin = (0.0, 0.0)
+        self._ai_accum = 0.0
         self._place()
         self.node.hide()
 
@@ -443,6 +447,7 @@ class PoliceCruiser:
         self._reverse_t = 0.0
         self._stuck_t = 0.0
         self._stuck_origin = (float(x), float(y))
+        self._ai_accum = 0.0
         self._active = True
         self.node.show()
         self._place()
@@ -936,13 +941,16 @@ class PolicePursuitManager:
         self._pursuit_arrow_root.hide()
 
     def _refresh_wanted_hud(self, *, force: bool = False) -> None:
-        del force
         stars = self.wanted.wanted_stars
         evade_t = self.wanted.evasion_timer
         hiding = bool(getattr(self.wanted, "_hiding", False))
         t = self.app.clock.getFrameTime()
 
         if stars <= 0:
+            key = (0, -1, False, False)
+            if not force and key == getattr(self, "_wanted_hud_key", None):
+                return
+            self._wanted_hud_key = key
             for star in self._wanted_stars_np:
                 star.setColor(
                     _STAR_INACTIVE[0],
@@ -959,18 +967,29 @@ class PolicePursuitManager:
         if evade_t <= 0.0:
             phase = int(t / STAR_STROBE) % 3
             lit = (_STAR_RED, _STAR_BLUE, _STAR_WHITE)[phase]
-            self._wanted_cd_bg.hide()
-            self._wanted_cd_fill.hide()
+            cd_frac = -1.0
+            key = (stars, phase, hiding, False)
         else:
-            # 1.2 Hz alpha pulse between 0.35 and 0.85.
+            # Quantize pulse so we don't rewrite materials every frame.
+            pulse_q = int(t * STAR_EVADE_HZ * 8.0)
             pulse = 0.35 + 0.50 * (
                 0.5 + 0.5 * math.sin(t * math.tau * STAR_EVADE_HZ)
             )
             lit = (_STAR_SILVER[0], _STAR_SILVER[1], _STAR_SILVER[2], pulse)
-            frac = max(0.0, min(1.0, evade_t / EVASION_DROP_TIME))
+            cd_frac = max(0.0, min(1.0, evade_t / EVASION_DROP_TIME))
+            key = (stars, pulse_q, hiding, True, round(cd_frac, 2))
+
+        if not force and key == getattr(self, "_wanted_hud_key", None):
+            return
+        self._wanted_hud_key = key
+
+        if evade_t <= 0.0:
+            self._wanted_cd_bg.hide()
+            self._wanted_cd_fill.hide()
+        else:
             self._wanted_cd_bg.show()
             self._wanted_cd_fill.show()
-            self._wanted_cd_fill.setScale(frac, 1.0, 1.0)
+            self._wanted_cd_fill.setScale(cd_frac, 1.0, 1.0)
 
         for i, star in enumerate(self._wanted_stars_np):
             if i < stars:
@@ -986,15 +1005,21 @@ class PolicePursuitManager:
     def _refresh_health_hud(self, *, force: bool = False) -> None:
         hp = self.player_health
         frac = max(0.0, min(1.0, hp / float(self.max_health)))
-        self._health_fill.setScale(frac, 1, 1)
         if hp > 60:
             color = (0.2, 0.78, 0.28, 0.95)
+            color_key = ("ok",)
         elif hp > 40:
             color = (0.92, 0.7, 0.12, 0.95)
+            color_key = ("warn",)
         else:
             pulse = 0.55 + 0.45 * abs(math.sin(self.app.clock.getFrameTime() * 8.0))
             color = (0.95, 0.12, 0.1, pulse)
-        self._health_fill.setColor(*color)
+            color_key = ("crit", int(self.app.clock.getFrameTime() * 16.0))
+        hud_key = (int(hp), round(frac, 2), color_key)
+        if force or hud_key != getattr(self, "_health_hud_key", None):
+            self._health_hud_key = hud_key
+            self._health_fill.setScale(frac, 1, 1)
+            self._health_fill.setColor(*color)
         text = f"HEALTH: {int(hp)} / {self.max_health}"
         if force or text != getattr(self, "_health_label", ""):
             self._health_label = text
@@ -1571,6 +1596,8 @@ class PolicePursuitManager:
         """Detect player vs civilian AI traffic (COLLIDER_TRAFFIC). Returns hit."""
         del player
         cars = getattr(self.app, "_cars", None) or ()
+        if not cars:
+            return False
         px, py = player_obb.x, player_obb.y
         now = self.app.clock.getFrameTime()
         for car in cars:
@@ -1663,6 +1690,8 @@ class PolicePursuitManager:
             if active_n < need:
                 self._sync_cruiser_count(need)
 
+        # Far cruisers skip steer/whiskers/SAT between AI ticks; near always run.
+        far_ai_ticks: set[int] = set()
         for idx, cruiser in enumerate(self.cruisers):
             if not cruiser.active:
                 continue
@@ -1693,14 +1722,30 @@ class PolicePursuitManager:
             if dist <= PURSUIT_INDICATOR_DIST and self.wanted.wanted_stars > 0:
                 pursuit_near = True
 
+            near_player = dist <= PURSUIT_INDICATOR_DIST
+            if not near_player:
+                cruiser._ai_accum += dt
+                if cruiser._ai_accum < FAR_AI_INTERVAL:
+                    # Coast on last velocity between AI ticks (visuals via _place).
+                    cruiser.pos[0] += cruiser.vx * dt
+                    cruiser.pos[1] += cruiser.vy * dt
+                    continue
+                ai_dt = cruiser._ai_accum
+                cruiser._ai_accum = 0.0
+                far_ai_ticks.add(idx)
+            else:
+                cruiser._ai_accum = 0.0
+                ai_dt = dt
+                far_ai_ticks.add(idx)
+
             # Pending despawn / zero heat: coast without ramming.
             if self.wanted.wanted_stars <= 0 or idx in self._pending_despawn:
-                cruiser.speed = max(SPEED_FLOOR, cruiser.speed - 4.0 * dt)
+                cruiser.speed = max(SPEED_FLOOR, cruiser.speed - 4.0 * ai_dt)
                 rad = math.radians(cruiser.heading)
                 cruiser.vx = math.cos(rad) * cruiser.speed
                 cruiser.vy = math.sin(rad) * cruiser.speed
-                cruiser.pos[0] += cruiser.vx * dt
-                cruiser.pos[1] += cruiser.vy * dt
+                cruiser.pos[0] += cruiser.vx * ai_dt
+                cruiser.pos[1] += cruiser.vy * ai_dt
                 self._separate_static(cruiser)
                 continue
 
@@ -1718,7 +1763,7 @@ class PolicePursuitManager:
                 tx = px - fx * FOLLOW_BACK
                 ty = py - fy * FOLLOW_BACK
                 self._steer_toward(
-                    cruiser, tx, ty, dt, cop_cap, avoid_walls=close_whiskers
+                    cruiser, tx, ty, ai_dt, cop_cap, avoid_walls=close_whiskers
                 )
             elif dist > CLOSE_RANGE:
                 if cruiser.target_node is None:
@@ -1744,13 +1789,13 @@ class PolicePursuitManager:
                             cruiser,
                             px,
                             py,
-                            dt,
+                            ai_dt,
                             cop_cap,
                             avoid_walls=close_whiskers,
                         )
                     else:
                         self._steer_toward(
-                            cruiser, tn.x, tn.y, dt, cop_cap, avoid_walls=False
+                            cruiser, tn.x, tn.y, ai_dt, cop_cap, avoid_walls=False
                         )
             else:
                 # Close-range intercept; 4+ stars bias into a PIT angle.
@@ -1763,11 +1808,11 @@ class PolicePursuitManager:
                     tx = px - fx * 0.55 + (-fy) * side * 0.35
                     ty = py - fy * 0.55 + fx * side * 0.35
                 self._steer_toward(
-                    cruiser, tx, ty, dt, cop_cap, avoid_walls=True
+                    cruiser, tx, ty, ai_dt, cop_cap, avoid_walls=True
                 )
 
             self._separate_static(cruiser)
-            self._update_stuck(cruiser, dt, px, py)
+            self._update_stuck(cruiser, ai_dt, px, py)
 
         # Refresh player OBB after any earlier static push (cops may have moved).
         px, py = player._car_pos[0], player._car_pos[1]
@@ -1825,10 +1870,12 @@ class PolicePursuitManager:
             player_obb.vx * fx + player_obb.vy * fy
         ) / max(_UNITS_PER_M, 1e-9)
 
-        for cruiser in self.cruisers:
+        for idx, cruiser in enumerate(self.cruisers):
             if not cruiser.active:
                 continue
-            self._separate_static(cruiser)
+            # Final SAT only on AI ticks (near every frame; far ~15 Hz).
+            if idx in far_ai_ticks:
+                self._separate_static(cruiser)
             cruiser._place()
 
         player._place()

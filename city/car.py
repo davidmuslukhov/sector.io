@@ -3482,8 +3482,10 @@ class PlayerCar:
     _OBB_HALF_L = PLAYER_HALF_L
     _OBB_HALF_W = PLAYER_HALF_W
     # Motion substep length; raised step budget covers high speed at low FPS.
-    _STEP_LEN = 0.50 * _CAR_WORLD_SCALE
-    _MAX_SUBSTEPS = 8
+    # Slightly longer steps + lower cap cut chase-mode collision cost without
+    # tunneling thin fences (spatial barrier query still runs each step).
+    _STEP_LEN = 0.65 * _CAR_WORLD_SCALE
+    _MAX_SUBSTEPS = 5
     # Match CityApp._street_at shoulder so HUD "Off road" agrees with this.
     _ROAD_SHOULDER = ROAD_SHOULDER
 
