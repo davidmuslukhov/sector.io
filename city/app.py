@@ -36,6 +36,7 @@ from city.daycycle import SUNRISE_SECONDS, DayNightCycle
 from city.downtown_highrises import build_downtown_highrises
 from city.minimap import MinimapSystem
 from city.police import PolicePursuitManager
+from city.traffic import CivilianTrafficManager
 from city.chicago_street_names import highway_label
 from city.districts import (
     CITY_CENTRE_BLOCKS,
@@ -956,6 +957,14 @@ class CityApp(ShowBase):
                 unit_count=8,
                 collision_world=world,
             )
+            # Pooled civilian traffic (150 slots, rolling camera bubble).
+            self._civilian_traffic = CivilianTrafficManager(
+                self,
+                arterials,
+                surface_z,
+                collision_world=world,
+                graph=getattr(self, "_traffic_lanes_graph", None),
+            )
             self._landmarks = install_landmark_system(self)
             self._minimap = MinimapSystem(self, arterials)
             # Live repair triggers + HUD (needs player / police health).
@@ -1356,7 +1365,14 @@ class CityApp(ShowBase):
         cars: list = []
         if self._player_car is not None:
             cars.append(self._player_car)
-        cars.extend(self._cars)
+        for car in self._cars:
+            # Pooled civilian slots: only cycle onto active / shown cars.
+            if hasattr(car, "active") and not car.active:
+                continue
+            node = getattr(car, "car", None)
+            if node is not None and hasattr(node, "isHidden") and node.isHidden():
+                continue
+            cars.append(car)
         return cars
 
     def _car_look_at(self, car) -> list[float]:

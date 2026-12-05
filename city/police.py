@@ -1595,12 +1595,20 @@ class PolicePursuitManager:
     def _scan_traffic_collisions(self, player, player_obb: OBB2D) -> bool:
         """Detect player vs civilian AI traffic (COLLIDER_TRAFFIC). Returns hit."""
         del player
+        # CivilianTrafficManager already applies knockback + wanted notify.
+        traffic_mgr = getattr(self.app, "_civilian_traffic", None)
+        if traffic_mgr is not None and getattr(traffic_mgr, "consumed_hit", None):
+            if traffic_mgr.consumed_hit():
+                return True
+            return False
         cars = getattr(self.app, "_cars", None) or ()
         if not cars:
             return False
         px, py = player_obb.x, player_obb.y
         now = self.app.clock.getFrameTime()
         for car in cars:
+            if not getattr(car, "active", True):
+                continue
             cx = car._car_pos[0]
             cy = car._car_pos[1]
             if abs(cx - px) > 0.35 or abs(cy - py) > 0.35:
@@ -1608,11 +1616,13 @@ class PolicePursuitManager:
             if math.hypot(cx - px, cy - py) > 0.28:
                 continue
             heading = float(getattr(car, "_car_heading", 0.0))
+            half_l = float(getattr(car, "half_l", TRAFFIC_HALF_L))
+            half_w = float(getattr(car, "half_w", TRAFFIC_HALF_W))
             traffic = OBB2D(
                 cx,
                 cy,
-                TRAFFIC_HALF_L,
-                TRAFFIC_HALF_W,
+                half_l,
+                half_w,
                 heading,
                 tag=COLLIDER_TRAFFIC,
             )
