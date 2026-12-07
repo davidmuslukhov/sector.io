@@ -126,10 +126,10 @@ def _deck_top(z_offset: float = 0.0) -> float:
     """Match make_flat_deck_batch(top_only=True) road surface."""
     return flat_deck_surface_z(float(z_offset), _ROAD_THICKNESS, top_only=True)
 
-LIGHTS_HIDE_DIST = 150.0
-LIGHTS_VIEW_FACTOR = 0.18
-LIGHTS_VIEW_MIN = 35.0
-LIGHTS_MAX_TILES = 4  # poles / bulbs
+LIGHTS_HIDE_DIST = 135.0
+LIGHTS_VIEW_FACTOR = 0.15
+LIGHTS_VIEW_MIN = 30.0
+LIGHTS_MAX_TILES = 3  # poles / bulbs
 LIGHTS_MAX_POOL_TILES = 1  # additive pools are the expensive draw
 WARMUP_SECONDS = 1.2
 

@@ -1,6 +1,6 @@
 """Ultra-fast pooled civilian traffic for the Chicago 2× road network.
 
-Fixed 150-slot pool, rolling camera bubble, O(1) per-lane following, shared
+Fixed-slot pool, rolling camera bubble, O(1) per-lane following, shared
 low-poly hulls, and a single-batch headlight/taillight/blinker mesh. Never
 allocates or destroys vehicle NodePaths during gameplay.
 
@@ -39,15 +39,23 @@ from city.road_graph import (
 )
 
 # ---- Pool / bubble (world units @ 42.2 u / mile) ----
-POOL_SIZE = 150
+POOL_SIZE = 120
 SPAWN_MIN = 35.0
 SPAWN_MAX = 65.0
 DESPAWN_RADIUS = 75.0
 SPAWN_HZ = 4.0
 SPAWN_INTERVAL = 1.0 / SPAWN_HZ
 CLEARANCE = 2.5
-COLLISION_RADIUS = 20.0
+COLLISION_RADIUS = 18.0
 HIT_PAUSE = 2.5
+# Mesh writes: near every frame; mid/far throttled (sim state still per-frame).
+PLACE_NEAR_R = 22.0
+PLACE_MID_R = 45.0
+PLACE_MID_INTERVAL = 1.0 / 24.0
+PLACE_FAR_INTERVAL = 1.0 / 12.0
+# Lamp batch rewrite — blinkers are ~2.2 Hz, 20 Hz is plenty.
+LIGHTS_HZ = 20.0
+LIGHTS_INTERVAL = 1.0 / LIGHTS_HZ
 
 # ---- IDM / car-following / signals ----
 FOLLOW_GAP = 0.45
@@ -211,6 +219,7 @@ class LaneSegment:
     cruise: float = 2.5
     density: str = "light"  # high | medium | light
     route: str = ""
+    heading: float = 0.0  # cached degrees
 
     def world_xy(self, dist: float, lateral_extra: float = 0.0) -> tuple[float, float]:
         t = dist / self.length if self.length > 1e-6 else 0.0
@@ -220,7 +229,7 @@ class LaneSegment:
         return cx + self.rx * off, cy + self.ry * off
 
     def heading_deg(self) -> float:
-        return math.degrees(math.atan2(self.uy, self.ux))
+        return self.heading
 
     def approach_dir(self) -> tuple[int, int]:
         if abs(self.ux) >= abs(self.uy):
@@ -288,6 +297,8 @@ class TrafficVehicle:
     _car_heading: float = 0.0
     _car_z: float = Z_BODY
     car: NodePath | None = None
+    _place_age: float = 1e9
+    _vis_heading: float = 1e9
 
     def sync_duck(self) -> None:
         self._car_pos[0] = self.x
@@ -661,7 +672,7 @@ def _vehicle_templates() -> dict[int, NodePath]:
 class TrafficLightsBatch:
     """One dynamic GeomNode for every active car's head/tail/blinker lamps."""
 
-    # 150 cars × (2 tail + 2 head + 4 signal corners).
+    # Pool × (2 tail + 2 head + 4 signal corners).
     _MAX_QUADS = POOL_SIZE * 8
 
     def __init__(self, parent: NodePath) -> None:
@@ -686,6 +697,7 @@ class TrafficLightsBatch:
         self.node.setAttrib(ColorBlendAttrib.make(ColorBlendAttrib.MAdd))
         self.node.setDepthWrite(False)
         self.node.setBin("fixed", 8)
+        self._prev_written = 0
         self._clear_all()
 
     def _clear_all(self) -> None:
@@ -694,6 +706,7 @@ class TrafficLightsBatch:
         for _ in range(self._MAX_QUADS * 4):
             self._vertex.setData3(0.0, 0.0, -10.0)
             self._color.setData4(0.0, 0.0, 0.0, 0.0)
+        self._prev_written = 0
 
     def rewrite(self, vehicles: list[TrafficVehicle], *, night: bool, t: float) -> None:
         self._vertex.setRow(0)
@@ -765,11 +778,15 @@ class TrafficLightsBatch:
                     ry = v.y - hy * v.half_l * 0.92 + ly * side * v.half_w * 0.78
                     quad(rx, ry, LIGHT_SIGNAL_Z, hx, hy, lx, ly, 0.007, 0.006, AMBER)
 
-        while written < self._MAX_QUADS:
+        # Only clear quads that were live last frame but unused now.
+        active = written
+        clear_until = max(active, self._prev_written)
+        while written < clear_until:
             for _ in range(4):
                 self._vertex.setData3(0.0, 0.0, -10.0)
                 self._color.setData4(0.0, 0.0, 0.0, 0.0)
             written += 1
+        self._prev_written = active
 
 
 class CivilianTrafficManager:
@@ -850,6 +867,8 @@ class CivilianTrafficManager:
         self._spawn_accum = SPAWN_INTERVAL
         self._hit_this_frame = False
         self._sim_t = 0.0
+        self._lights_accum = LIGHTS_INTERVAL
+        self._view_xy = (0.0, 0.0)
         app._cars = self.vehicles
         app._civilian_traffic = self
         app.taskMgr.add(self.update, "civilian-traffic", sort=-5)
@@ -968,6 +987,7 @@ class CivilianTrafficManager:
                 cruise=random.uniform(speed_lo, speed_hi),
                 density=dens,
                 route=route,
+                heading=math.degrees(math.atan2(uy, ux)),
             )
             self.segments.append(seg)
             self._out_by_start[start_key].append(sid)
@@ -1040,6 +1060,7 @@ class CivilianTrafficManager:
 
         self._hit_this_frame = False
         self._sim_t += dt
+        self._view_xy = (px, py)
         self._spawn_accum += dt
         if self._spawn_accum >= SPAWN_INTERVAL:
             self._spawn_accum = 0.0
@@ -1048,8 +1069,11 @@ class CivilianTrafficManager:
         self._simulate(dt)
         if player is not None and getattr(self.app, "_car_mode", False):
             self._sync_collision(player, px, py)
-        night = bool(getattr(self.app, "_vehicle_lights_on", False))
-        self.lights.rewrite(self.vehicles, night=night, t=self._sim_t)
+        self._lights_accum += dt
+        if self._lights_accum >= LIGHTS_INTERVAL:
+            self._lights_accum = 0.0
+            night = bool(getattr(self.app, "_vehicle_lights_on", False))
+            self.lights.rewrite(self.vehicles, night=night, t=self._sim_t)
         return task.cont
 
     def _deactivate(self, slot: TrafficVehicle) -> None:
@@ -1185,11 +1209,13 @@ class CivilianTrafficManager:
         self._roll_personality(slot, seg)
         # Spawn below cruise so cars visibly accelerate into the bubble.
         slot.speed = slot.cruise * random.uniform(0.35, 0.70)
-        slot.heading = seg.heading_deg()
+        slot.heading = seg.heading
         slot.x, slot.y = x, y
         slot.pause_t = 0.0
+        slot._place_age = 0.0
+        slot._vis_heading = slot.heading
         slot.node.setPos(x, y, self.road_top + Z_BODY)
-        slot.node.setHpr(slot.heading, 0.0, 0.0)
+        slot.node.setH(slot.heading)
         slot.node.show()
         slot.sync_duck()
 
@@ -1504,24 +1530,49 @@ class CivilianTrafficManager:
             if abs(slot.lateral - POLICE_YIELD_SHIFT) < 0.02:
                 slot.lateral = 0.0
 
-    def _place_slot(self, slot: TrafficVehicle, seg: LaneSegment) -> None:
+    def _place_slot(
+        self, slot: TrafficVehicle, seg: LaneSegment, *, force: bool = False
+    ) -> None:
         if slot.turning:
+            slot.sync_duck()
             slot.node.setPos(slot.x, slot.y, self.road_top + Z_BODY)
-            slot.node.setH(slot.heading)
-        else:
-            slot.x, slot.y = seg.world_xy(slot.dist, slot.lateral)
-            slot.heading = seg.heading_deg()
-            slot.node.setPos(slot.x, slot.y, self.road_top + Z_BODY)
-            slot.node.setH(slot.heading)
+            if abs(slot.heading - slot._vis_heading) > 0.4:
+                slot._vis_heading = slot.heading
+                slot.node.setH(slot.heading)
+            slot._place_age = 0.0
+            return
+
+        slot.x, slot.y = seg.world_xy(slot.dist, slot.lateral)
+        slot.heading = seg.heading
         slot.sync_duck()
+
+        vx, vy = self._view_xy
+        dx, dy = slot.x - vx, slot.y - vy
+        d2 = dx * dx + dy * dy
+        if d2 <= PLACE_NEAR_R * PLACE_NEAR_R:
+            interval = 0.0
+        elif d2 <= PLACE_MID_R * PLACE_MID_R:
+            interval = PLACE_MID_INTERVAL
+        else:
+            interval = PLACE_FAR_INTERVAL
+        if not force and slot._place_age < interval:
+            return
+        slot._place_age = 0.0
+        slot.node.setPos(slot.x, slot.y, self.road_top + Z_BODY)
+        if abs(slot.heading - slot._vis_heading) > 0.4:
+            slot._vis_heading = slot.heading
+            slot.node.setH(slot.heading)
 
     def _simulate(self, dt: float) -> None:
         by_seg: dict[int, list[TrafficVehicle]] = defaultdict(list)
         for slot in self.vehicles:
+            if slot.active:
+                slot._place_age += dt
             if slot.active and slot.seg_id >= 0 and not slot.turning:
                 by_seg[slot.seg_id].append(slot)
         for bucket in by_seg.values():
-            bucket.sort(key=lambda c: c.dist)
+            if len(bucket) > 1:
+                bucket.sort(key=lambda c: c.dist)
 
         signals = getattr(self.app, "_signals", None)
 
@@ -1634,7 +1685,10 @@ class CivilianTrafficManager:
                 else:
                     if bus_mode == "pull" and slot.dist > stop_gate:
                         slot.dist = stop_gate
-                    self._place_slot(slot, self.segments[slot.seg_id] if slot.seg_id >= 0 else seg_for_slot)
+                    self._place_slot(
+                        slot,
+                        self.segments[slot.seg_id] if slot.seg_id >= 0 else seg_for_slot,
+                    )
 
         # Bezier intersection arcs (independent of lane buckets).
         for slot in turning:
@@ -1740,8 +1794,8 @@ class CivilianTrafficManager:
         slot.cruise = nxt.cruise * random.uniform(0.92, 1.08) * slot.driver_aggression
         if slot.body in (BODY_BUS, BODY_SEMI):
             slot.cruise = nxt.cruise * random.uniform(0.82, 0.95) * slot.driver_aggression
-        slot.heading = nxt.heading_deg()
-        self._place_slot(slot, nxt)
+        slot.heading = nxt.heading
+        self._place_slot(slot, nxt, force=True)
 
     def _sync_collision(self, player, px: float, py: float) -> None:
         world = self.collision

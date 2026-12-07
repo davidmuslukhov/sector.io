@@ -31,6 +31,8 @@ def configure() -> argparse.Namespace:
     loadPrcFileData("", "multisamples 0")
     # Roads are untextured; anisotropy does nothing useful here.
     loadPrcFileData("", "texture-anisotropic-degree 1")
+    # No audio in this viewer — skip mixer init cost.
+    loadPrcFileData("", "audio-library-name null")
     # Skip unused fixed-function extras.
     loadPrcFileData("", "show-frame-rate-meter 0")
     return args

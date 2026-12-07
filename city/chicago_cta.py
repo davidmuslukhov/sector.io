@@ -69,10 +69,10 @@ HEADWAY = 2.5
 STATION_STOP_R2 = 0.55 * 0.55
 
 # LOD — hide far sectors in overview (same spirit as airports / housing).
-CTA_HIDE_DIST = 380.0
-CTA_VIEW_FACTOR = 0.40
-CTA_VIEW_MIN = 70.0
-CTA_MAX_TILES = 8
+CTA_HIDE_DIST = 340.0
+CTA_VIEW_FACTOR = 0.35
+CTA_VIEW_MIN = 60.0
+CTA_MAX_TILES = 6
 # Hide / skip placing train meshes beyond this look-at radius (sim still ticks).
 CTA_TRAIN_HIDE_DIST = 110.0
 # Headway order rarely changes — re-sort lines at this rate.

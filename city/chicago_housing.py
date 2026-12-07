@@ -23,7 +23,12 @@ from city.collision2d import (
 )
 from city.geo import CLEARANCE_VOIDS, MIDWAY_VOID, OHARE_VOID
 from city.materials import rgba_material, roof_material, sidewalk_material
-from city.mesh import box_instance, make_gable_roof, make_pyramid
+from city.mesh import (
+    SIDEWALK_WALK_WIDTH,
+    box_instance,
+    make_gable_roof,
+    make_pyramid,
+)
 from city.plan import CityPlan, _dist2_point_segment
 
 # Pocket-park AABBs (lazy) — imported after chicago_parks defines them.
@@ -127,15 +132,15 @@ CLEAR_COLLECTOR = 0.40
 CLEAR_MINOR = 0.25
 
 SECTOR_SIZE = UNITS_PER_MILE  # 1×1 mile sectors
-HOUSING_HIDE_DIST = 180.0
-HOUSING_VIEW_FACTOR = 0.18
-HOUSING_VIEW_MIN = 40.0
+HOUSING_HIDE_DIST = 165.0
+HOUSING_VIEW_FACTOR = 0.15
+HOUSING_VIEW_MIN = 36.0
 HOUSING_MAX_TILES = 3  # each sector is heavy after bake — keep the cap tight
-DETAIL_LOD_FAR = 75.0  # garages / driveways / dormers drop past this
+DETAIL_LOD_FAR = 55.0  # garages / driveways / dormers drop past this
 # Stream budget — never bake a full mile-sector on one frame (that stuttered ~1s).
-STREAM_BUDGET_S = 0.004  # soft fill budget; flatten always yields the frame
-STREAM_PREFETCH = SECTOR_SIZE * 1.85  # start baking before the sector is in view
-STREAM_FLATTEN_EVERY = 12  # smaller chunks so each flatten stays short
+STREAM_BUDGET_S = 0.0035  # soft fill budget; flatten always yields the frame
+STREAM_PREFETCH = SECTOR_SIZE * 1.65  # start baking before the sector is in view
+STREAM_FLATTEN_EVERY = 10  # smaller chunks so each flatten stays short
 
 # Startup builds the dense inner box; suburban mile-sectors stream on approach.
 HOUSING_BUILD_X0 = ZONE1_X0
@@ -1345,12 +1350,14 @@ def _place_frontage(
     if a1 <= a0 + INNER_LOT_W:
         return 0
 
+    # Keep house fronts past the sidewalk outer edge (asphalt half + walk strip).
+    _walk_clear = SIDEWALK_WALK_WIDTH + 0.04
     if street_y is not None:
-        clear = max(CLEAR_MINOR, roads.road_width_at_y(street_y) * 0.5 + 0.08)
+        clear = max(CLEAR_MINOR, roads.road_width_at_y(street_y) * 0.5 + _walk_clear)
         arterial_face = roads.is_suburban_arterial(y=street_y)
     else:
         assert street_x is not None
-        clear = max(CLEAR_MINOR, roads.road_width_at_x(street_x) * 0.5 + 0.08)
+        clear = max(CLEAR_MINOR, roads.road_width_at_x(street_x) * 0.5 + _walk_clear)
         arterial_face = roads.is_suburban_arterial(x=street_x)
 
     # Probe zone at frontage mid-span.

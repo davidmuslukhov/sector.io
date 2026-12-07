@@ -36,6 +36,7 @@ from city.daycycle import SUNRISE_SECONDS, DayNightCycle
 from city.downtown_highrises import build_downtown_highrises
 from city.minimap import MinimapSystem
 from city.police import PolicePursuitManager
+from city.pedestrians import PedestrianManager
 from city.traffic import CivilianTrafficManager
 from city.chicago_street_names import highway_label
 from city.districts import (
@@ -51,6 +52,7 @@ from city.materials import (
     lawn_material,
     mark_material,
     road_material,
+    sidewalk_material,
 )
 from city.mesh import (
     _dist2_point_segment,
@@ -58,7 +60,12 @@ from city.mesh import (
     flat_deck_surface_z,
     make_flat_deck_batch,
     make_highway_ribbon,
+    make_sidewalk_deck_batch,
+    make_sidewalk_ribbon,
     make_sky_dome,
+    sidewalk_gap_discs,
+    split_deck_segments_around_gaps,
+    split_polyline_for_sidewalks,
     z_cylinder_instance,
 )
 from city.chicago_housing import (
@@ -112,9 +119,9 @@ _BARRIER_SPAN = 1.2
 _BARRIER_MIN_RUN = 2.5
 # Minor-street spatial tiles (2 miles) — only nearby tiles draw when zoomed in.
 _MINOR_TILE = 84.4
-_MINOR_HIDE_DIST = 220.0
-_COLLECTOR_HIDE_DIST = 450.0
-_SIGNAL_HIDE_DIST = 320.0
+_MINOR_HIDE_DIST = 200.0
+_COLLECTOR_HIDE_DIST = 400.0
+_SIGNAL_HIDE_DIST = 280.0
 _HOUSING_HIDE_DIST = HOUSING_HIDE_DIST
 _HOUSING_MAX_TILES = HOUSING_MAX_TILES
 _LIGHTS_HIDE_DIST = LIGHTS_HIDE_DIST
@@ -514,22 +521,41 @@ class CityApp(ShowBase):
                         )
                     )
 
+        walk_mat = sidewalk_material()
+        # Open sidewalks at every surface-road crossing so concrete stays on
+        # block edges — never fills the intersection pad.
+        walk_gaps = sidewalk_gap_discs(arterials)
+        self._sidewalk_gaps = walk_gaps
         self._minor_tiles: list[tuple[float, float, object]] = []
         for (tx, ty), segs in minor_tiles.items():
-            deck = self.minor_streets_node.attachNewNode(
+            # Tile root owns asphalt + sidewalks so LOD show/hide stays in sync.
+            tile = self.minor_streets_node.attachNewNode(f"minor_tile_{tx}_{ty}")
+            deck = tile.attachNewNode(
                 make_flat_deck_batch(
                     segs,
                     road_thickness,
-                    name=f"minor_tile_{tx}_{ty}",
+                    name=f"minor_asphalt_{tx}_{ty}",
                     top_only=True,
                 )
             )
             deck.setMaterial(road_mat, 1)
             deck.flattenStrong()
+            walk_segs = split_deck_segments_around_gaps(segs, walk_gaps)
+            if walk_segs:
+                walks = tile.attachNewNode(
+                    make_sidewalk_deck_batch(
+                        walk_segs,
+                        road_thickness,
+                        name=f"minor_walks_{tx}_{ty}",
+                        top_only=True,
+                    )
+                )
+                walks.setMaterial(walk_mat, 1)
+                walks.flattenStrong()
             cx = (tx + 0.5) * _MINOR_TILE
             cy = (ty + 0.5) * _MINOR_TILE
-            deck.hide()
-            self._minor_tiles.append((cx, cy, deck))
+            tile.hide()
+            self._minor_tiles.append((cx, cy, tile))
         self._minor_tiles_hidden = True
 
         if collector_segs:
@@ -542,6 +568,17 @@ class CityApp(ShowBase):
                 )
             )
             deck.setMaterial(road_mat, 1)
+            walk_segs = split_deck_segments_around_gaps(collector_segs, walk_gaps)
+            if walk_segs:
+                walks = self.collectors_node.attachNewNode(
+                    make_sidewalk_deck_batch(
+                        walk_segs,
+                        road_thickness,
+                        name="collectors_walks",
+                        top_only=True,
+                    )
+                )
+                walks.setMaterial(walk_mat, 1)
         self.collectors_node.flattenStrong()
         self.collectors_node.hide()
         self._collectors_hidden = True
@@ -601,6 +638,17 @@ class CityApp(ShowBase):
                 )
                 deck.setPos(0.0, 0.0, surface - road_thickness * 0.5)
                 deck.setMaterial(road_mat, 1)
+                if layer != "expressway":
+                    for walk_pts in split_polyline_for_sidewalks(pts, walk_gaps):
+                        if len(walk_pts) < 2:
+                            continue
+                        walks = parent.attachNewNode(
+                            make_sidewalk_ribbon(
+                                walk_pts, route_width, road_thickness
+                            )
+                        )
+                        walks.setPos(0.0, 0.0, surface - road_thickness * 0.5)
+                        walks.setMaterial(walk_mat, 1)
                 for i in range(len(pts) - 1):
                     add_drive_seg(
                         float(pts[i][0]),
@@ -659,6 +707,17 @@ class CityApp(ShowBase):
                 )
             )
             deck.setMaterial(road_mat, 1)
+            walk_segs = split_deck_segments_around_gaps(arterial_segs, walk_gaps)
+            if walk_segs:
+                walks = self.arterials_node.attachNewNode(
+                    make_sidewalk_deck_batch(
+                        walk_segs,
+                        road_thickness,
+                        name="arterials_walks",
+                        top_only=True,
+                    )
+                )
+                walks.setMaterial(walk_mat, 1)
         if expressway_segs:
             deck = self.expressways_node.attachNewNode(
                 make_flat_deck_batch(
@@ -957,13 +1016,20 @@ class CityApp(ShowBase):
                 unit_count=8,
                 collision_world=world,
             )
-            # Pooled civilian traffic (150 slots, rolling camera bubble).
+            # Pooled civilian traffic (rolling camera bubble).
             self._civilian_traffic = CivilianTrafficManager(
                 self,
                 arterials,
                 surface_z,
                 collision_world=world,
                 graph=getattr(self, "_traffic_lanes_graph", None),
+            )
+            # Sidewalk pedestrians (pooled slots, same bubble discipline).
+            self._pedestrians = PedestrianManager(
+                self,
+                arterials,
+                surface_z,
+                collision_world=world,
             )
             self._landmarks = install_landmark_system(self)
             self._minimap = MinimapSystem(self, arterials)
@@ -980,6 +1046,7 @@ class CityApp(ShowBase):
             self._minimap = None
             self._repair_stations = None
             self._landmarks = None
+            self._pedestrians = None
         self._sim_paused = False
 
     def _repair_stations_task(self, task):
@@ -1660,7 +1727,7 @@ class CityApp(ShowBase):
         self.look_at = [look_x, look_y, look_z]
         # Local minor tiles around the car (map-mode distance would hide them).
         saved = self.distance
-        self.distance = 60.0
+        self.distance = 48.0
         self._update_road_lod(px, py)
         self.distance = saved
 
@@ -1752,8 +1819,8 @@ class CityApp(ShowBase):
         """Show only nearby minor tiles + a handful of road labels."""
         dist = self.distance
         # Coarser buckets in car mode — chase look moves continuously.
-        look_cell = 16.0 if self._car_mode else 8.0
-        dist_cell = 24.0 if self._car_mode else 12.0
+        look_cell = 20.0 if self._car_mode else 8.0
+        dist_cell = 28.0 if self._car_mode else 12.0
         # Skip work when the camera hasn't moved enough to change LOD.
         lod_key = (
             int(look_x // look_cell),
@@ -1871,7 +1938,7 @@ class CityApp(ShowBase):
             cta_ctrl.view_xy = (look_x, look_y)
             cta_ctrl.view_r2 = train_r * train_r
         if cta_tiles:
-            cta_cap = 5 if self._car_mode else CTA_MAX_TILES
+            cta_cap = 4 if self._car_mode else CTA_MAX_TILES
             cta_radius = max(CTA_VIEW_MIN, dist * CTA_VIEW_FACTOR) + CTA_SECTOR_SIZE * 0.4
             _show_capped_tiles(
                 cta_tiles,
@@ -1905,7 +1972,7 @@ class CityApp(ShowBase):
         # ---- Civic parks (1-mile flattenStrong sectors) ----
         park_tiles = getattr(self, "_park_tiles", None) or []
         if park_tiles:
-            park_cap = 4 if self._car_mode else _PARK_MAX_TILES
+            park_cap = 3 if self._car_mode else _PARK_MAX_TILES
             park_radius = max(PARKS_VIEW_MIN, dist * PARKS_VIEW_FACTOR) + SECTOR_SIZE * 0.45
             _show_capped_tiles(
                 park_tiles,
@@ -1927,7 +1994,7 @@ class CityApp(ShowBase):
             radius = max(HOUSING_VIEW_MIN, dist * HOUSING_VIEW_FACTOR) + SECTOR_SIZE * 0.35
             # Time-sliced suburb bake (prefetch); never blocks a full sector/frame.
             ensure_housing_sectors(look_x, look_y, radius, housing_tiles)
-            housing_cap = 3 if self._car_mode else _HOUSING_MAX_TILES
+            housing_cap = 2 if self._car_mode else _HOUSING_MAX_TILES
             # Cap select only — overview hide already handled above so
             # _show_capped_tiles won't flip the hidden flag incorrectly.
             self._housing_tiles_hidden = False
@@ -1983,7 +2050,7 @@ class CityApp(ShowBase):
 
         lit = getattr(self, "_street_lights_on", False)
         pool_cap = 1 if self._car_mode else _LIGHTS_MAX_POOL_TILES
-        pole_cap = 3 if self._car_mode else _LIGHTS_MAX_TILES
+        pole_cap = 2 if self._car_mode else _LIGHTS_MAX_TILES
         _lod_light_tiles(
             getattr(self, "_lights_pole_tiles", None) or [],
             hidden_attr="_lights_pole_tiles_hidden",

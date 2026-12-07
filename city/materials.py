@@ -172,13 +172,13 @@ def bark_material() -> Material:
 
 
 def sidewalk_material() -> Material:
-    """Pale poured concrete for walkways between curb and lot."""
+    """Light grey poured concrete for walkways between curb and lot."""
     global _SIDEWALK_MATERIAL
     if _SIDEWALK_MATERIAL is None:
         material = Material()
-        material.setAmbient((0.32, 0.31, 0.29, 1))
-        material.setDiffuse((0.62, 0.6, 0.56, 1))
-        material.setSpecular((0.12, 0.12, 0.11, 1))
+        material.setAmbient((0.48, 0.48, 0.49, 1))
+        material.setDiffuse((0.78, 0.78, 0.80, 1))
+        material.setSpecular((0.14, 0.14, 0.15, 1))
         material.setShininess(5)
         _SIDEWALK_MATERIAL = material
     return _SIDEWALK_MATERIAL

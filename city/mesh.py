@@ -466,8 +466,8 @@ TREE_TEMPLATE: NodePath | None = None
 def make_sky_dome(
     radius: float = 4000.0,
     *,
-    rings: int = 8,
-    sectors: int = 24,
+    rings: int = 6,
+    sectors: int = 16,
     zenith: tuple[float, float, float] = (0.22, 0.42, 0.78),
     horizon_cool: tuple[float, float, float] = (0.62, 0.72, 0.86),
     horizon_warm: tuple[float, float, float] = (0.92, 0.82, 0.68),
@@ -1051,7 +1051,16 @@ def _segment_gap_exit_points(
         for sign in (-1.0, 1.0):
             t = (-bb + sign * root) / (2.0 * aa)
             if 0.0 < t < 1.0:
-                hits.append((t, ax + dx * t, ay + dy * t))
+                x = ax + dx * t
+                y = ay + dy * t
+                # Nudge onto the outside of the disc so float error doesn't
+                # classify the cut vertex as interior (which drops a piece).
+                fx, fy = x - gx, y - gy
+                fl = math.hypot(fx, fy) or 1.0
+                pad = max(1e-4, radius * 1e-4)
+                x = gx + fx / fl * (radius + pad)
+                y = gy + fy / fl * (radius + pad)
+                hits.append((t, x, y))
     hits.sort(key=lambda item: item[0])
     # Dedup near-identical crossings from overlapping discs.
     out: list[tuple[float, float, float]] = []
@@ -1272,6 +1281,209 @@ def flat_deck_surface_z(
     return float(z_center) + hz
 
 
+# Concrete walk strip just outside the asphalt edge (shared with pedestrians).
+SIDEWALK_WALK_WIDTH = 0.16
+SIDEWALK_Z_LIFT = 0.012
+# Layers that get curb sidewalks (not expressways / freeways).
+_SIDEWALK_LAYERS = frozenset({"arterial", "collector", "minor"})
+
+
+def _sidewalk_clear_radius(a_w: float, b_w: float, sin_angle: float) -> float:
+    """Centreline gap so sidewalks stop at the cross-street curb, not mid-pad."""
+    sin_a = max(0.25, min(1.0, abs(sin_angle)))
+    # Shared disc sized for the wider asphalt half (+ tiny margin so strips
+    # don't kiss inside the intersection).
+    return max(a_w, b_w) * 0.5 / sin_a + 0.05
+
+
+def sidewalk_gap_discs(
+    arterials: list[dict],
+    *,
+    layers: frozenset[str] = _SIDEWALK_LAYERS,
+) -> list[tuple[float, float, float]]:
+    """Intersection discs where sidewalk ribbons must open (edges only).
+
+    Uses proper segment crossings plus tight T-tip snaps (not the wide
+    median tip tolerance — that invented false opens at distant tips).
+    Expressways are excluded — they never get sidewalks.
+    """
+    routes = [
+        a
+        for a in arterials
+        if str(a.get("layer", "arterial")) in layers
+    ]
+    if not routes:
+        return []
+
+    named, segs, grid, cell = _arterial_segment_index(routes)
+    discs: list[tuple[float, float, float]] = []
+    merge = 0.75
+    merge2 = merge * merge
+    crossed: set[tuple[int, int]] = set()
+
+    def add_disc(x: float, y: float, radius: float) -> None:
+        for i, (dx, dy, dr) in enumerate(discs):
+            if (dx - x) * (dx - x) + (dy - y) * (dy - y) <= merge2:
+                discs[i] = (0.5 * (dx + x), 0.5 * (dy + y), max(dr, radius))
+                return
+        discs.append((float(x), float(y), float(radius)))
+
+    # Proper crossings only.
+    for idx, (ai, _si, ax, ay, bx, by, aux, auy) in enumerate(segs):
+        _a_name, a_w, _a_pts = named[ai]
+        for other in _nearby_segment_ids(grid, cell, ax, ay, bx, by):
+            if other <= idx:
+                continue
+            bi, _sj, cx, cy, dx, dy, bux, buy = segs[other]
+            if bi == ai:
+                continue
+            hit = _seg_intersection((ax, ay), (bx, by), (cx, cy), (dx, dy))
+            if hit is None:
+                continue
+            pair = (ai, bi) if ai < bi else (bi, ai)
+            crossed.add(pair)
+            _b_name, b_w, _b_pts = named[bi]
+            sin_a = abs(aux * buy - auy * bux)
+            add_disc(hit[0], hit[1], _sidewalk_clear_radius(a_w, b_w, sin_a))
+
+    # Real T-tips: endpoint sits on (or almost on) a foreign segment.
+    for ai, (_a_name, a_w, a_pts) in enumerate(named):
+        if len(a_pts) < 2:
+            continue
+        for tip_i, tip in ((0, a_pts[0]), (-1, a_pts[-1])):
+            tip_tol = max(0.28, 0.55 * a_w)
+            tip_tol2 = tip_tol * tip_tol
+            best: tuple[float, float, float, float, float, float] | None = None
+            for other in _nearby_segment_ids(
+                grid, cell, tip[0], tip[1], tip[0], tip[1], pad=tip_tol
+            ):
+                bi, sj, cx, cy, dx, dy, bux, buy = segs[other]
+                if bi == ai:
+                    continue
+                pair = (ai, bi) if ai < bi else (bi, ai)
+                if pair in crossed:
+                    continue
+                d2, qx, qy = _dist2_point_segment(tip[0], tip[1], cx, cy, dx, dy)
+                if d2 > tip_tol2:
+                    continue
+                _b_name, b_w, _b_pts = named[bi]
+                if best is None or d2 < best[0]:
+                    best = (d2, qx, qy, b_w, bux, buy)
+            if best is None:
+                continue
+            _d2, qx, qy, b_w, bux, buy = best
+            if tip_i == 0:
+                aux, auy = _seg_unit(a_pts[0], a_pts[1])
+            else:
+                aux, auy = _seg_unit(a_pts[-2], a_pts[-1])
+            sin_a = abs(aux * buy - auy * bux)
+            add_disc(qx, qy, _sidewalk_clear_radius(a_w, b_w, sin_a))
+
+    return discs
+
+
+def _index_gap_discs(
+    gaps: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...],
+    *,
+    cell: float = 8.0,
+) -> tuple[dict[tuple[int, int], list[int]], float]:
+    grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for i, (gx, gy, r) in enumerate(gaps):
+        if r <= 0.0:
+            continue
+        i0 = int(math.floor((gx - r) / cell))
+        i1 = int(math.floor((gx + r) / cell))
+        j0 = int(math.floor((gy - r) / cell))
+        j1 = int(math.floor((gy + r) / cell))
+        for ci in range(i0, i1 + 1):
+            for cj in range(j0, j1 + 1):
+                grid[(ci, cj)].append(i)
+    return grid, cell
+
+
+def _gaps_near_aabb(
+    gaps: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...],
+    grid: dict[tuple[int, int], list[int]],
+    cell: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    *,
+    pad: float = 0.0,
+) -> list[tuple[float, float, float]]:
+    i0 = int(math.floor((min(x0, x1) - pad) / cell))
+    i1 = int(math.floor((max(x0, x1) + pad) / cell))
+    j0 = int(math.floor((min(y0, y1) - pad) / cell))
+    j1 = int(math.floor((max(y0, y1) + pad) / cell))
+    seen: set[int] = set()
+    out: list[tuple[float, float, float]] = []
+    for ci in range(i0, i1 + 1):
+        for cj in range(j0, j1 + 1):
+            for idx in grid.get((ci, cj), ()):
+                if idx in seen:
+                    continue
+                seen.add(idx)
+                out.append(gaps[idx])
+    return out
+
+
+def split_deck_segments_around_gaps(
+    segments: list[tuple[float, float, float, float, float, float]],
+    gaps: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...],
+    *,
+    min_len: float = 0.08,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """Cut road-deck segments so sidewalks stop at intersection curb edges."""
+    if not segments:
+        return []
+    if not gaps:
+        return list(segments)
+    grid, cell = _index_gap_discs(gaps)
+    out: list[tuple[float, float, float, float, float, float]] = []
+    for x0, y0, x1, y1, width, zc in segments:
+        local = _gaps_near_aabb(
+            gaps, grid, cell, x0, y0, x1, y1, pad=max(width, 1.0)
+        )
+        if not local:
+            out.append((x0, y0, x1, y1, width, zc))
+            continue
+        for piece in split_polyline_around_gaps([(x0, y0), (x1, y1)], local):
+            for i in range(len(piece) - 1):
+                ax, ay = piece[i]
+                bx, by = piece[i + 1]
+                if math.hypot(bx - ax, by - ay) >= min_len:
+                    out.append((ax, ay, bx, by, width, zc))
+    return out
+
+
+def split_polyline_for_sidewalks(
+    points: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+    gaps: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...],
+) -> list[list[tuple[float, float]]]:
+    """Split a centreline into sidewalk runs that stay outside intersection discs."""
+    pts = list(points)
+    if len(pts) < 2:
+        return []
+    if not gaps:
+        return [pts]
+    # Bound the query so city-scale gap lists stay cheap per ribbon.
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    grid, cell = _index_gap_discs(gaps)
+    local = _gaps_near_aabb(
+        gaps,
+        grid,
+        cell,
+        min(xs),
+        min(ys),
+        max(xs),
+        max(ys),
+        pad=2.0,
+    )
+    return split_polyline_around_gaps(pts, local)
+
+
 def make_flat_deck_batch(
     segments: list[tuple[float, float, float, float, float, float]],
     thickness: float,
@@ -1338,6 +1550,159 @@ def make_flat_deck_batch(
     geom = Geom(vdata)
     geom.addPrimitive(tris)
     node = GeomNode(name)
+    node.addGeom(geom)
+    return node
+
+
+def make_sidewalk_deck_batch(
+    segments: list[tuple[float, float, float, float, float, float]],
+    thickness: float,
+    *,
+    walk_width: float = SIDEWALK_WALK_WIDTH,
+    z_lift: float = SIDEWALK_Z_LIFT,
+    name: str = "sidewalk_deck",
+    top_only: bool = True,
+) -> GeomNode:
+    """Batched curb sidewalk strips for many road segments (both sides).
+
+    Each segment is ``(x0, y0, x1, y1, road_width, z_center)`` — same schema as
+    ``make_flat_deck_batch``. Skips expressway callers; walks sit just outside
+    the asphalt edge and slightly above the road surface.
+    """
+    if thickness <= 0.0:
+        raise ValueError("deck thickness must be positive")
+    if walk_width <= 0.0:
+        raise ValueError("walk_width must be positive")
+    fmt = GeomVertexFormat.getV3n3()
+    vdata = GeomVertexData(name, fmt, Geom.UHStatic)
+    vertex = GeomVertexWriter(vdata, "vertex")
+    normal = GeomVertexWriter(vdata, "normal")
+    tris = GeomTriangles(Geom.UHStatic)
+    row = 0
+    for x0, y0, x1, y1, width, zc in segments:
+        if width <= 0.0:
+            continue
+        dx = x1 - x0
+        dy = y1 - y0
+        length = math.hypot(dx, dy)
+        if length < 0.05:
+            continue
+        nx, ny = -dy / length, dx / length
+        half = width * 0.5
+        z_top = flat_deck_surface_z(zc, thickness, top_only=top_only) + z_lift
+        for sign in (1.0, -1.0):
+            inner = half
+            outer = half + walk_width
+            # Quad: inner-start, outer-start, outer-end, inner-end.
+            i0x = x0 + nx * sign * inner
+            i0y = y0 + ny * sign * inner
+            o0x = x0 + nx * sign * outer
+            o0y = y0 + ny * sign * outer
+            i1x = x1 + nx * sign * inner
+            i1y = y1 + ny * sign * inner
+            o1x = x1 + nx * sign * outer
+            o1y = y1 + ny * sign * outer
+            for x, y in ((i0x, i0y), (o0x, o0y), (o1x, o1y), (i1x, i1y)):
+                vertex.addData3(x, y, z_top)
+                normal.addData3(0.0, 0.0, 1.0)
+            # CCW from +Z so the top face is not back-face culled.
+            # Left of travel (+sign): i0→i1→o1→o0; right (−sign): i0→o0→o1→i1.
+            if sign >= 0.0:
+                tris.addVertices(row, row + 3, row + 2)
+                tris.addVertices(row, row + 2, row + 1)
+            else:
+                tris.addVertices(row, row + 1, row + 2)
+                tris.addVertices(row, row + 2, row + 3)
+            row += 4
+    if row == 0:
+        vertex.addData3(0.0, 0.0, 0.0)
+        normal.addData3(0.0, 0.0, 1.0)
+    tris.closePrimitive()
+    geom = Geom(vdata)
+    geom.addPrimitive(tris)
+    node = GeomNode(name)
+    node.addGeom(geom)
+    return node
+
+
+def make_sidewalk_ribbon(
+    points: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+    road_width: float,
+    thickness: float,
+    *,
+    walk_width: float = SIDEWALK_WALK_WIDTH,
+    z_lift: float = SIDEWALK_Z_LIFT,
+) -> GeomNode:
+    """Sidewalk strips along both edges of a curved centreline ribbon."""
+    if len(points) < 2:
+        raise ValueError("sidewalk ribbon needs at least two centreline points")
+    if road_width <= 0.0 or thickness <= 0.0 or walk_width <= 0.0:
+        raise ValueError("sidewalk ribbon dimensions must be positive")
+
+    tangents: list[tuple[float, float]] = []
+    for i, (x, y) in enumerate(points):
+        if i == 0:
+            dx = points[1][0] - x
+            dy = points[1][1] - y
+        elif i == len(points) - 1:
+            dx = x - points[i - 1][0]
+            dy = y - points[i - 1][1]
+        else:
+            dx = points[i + 1][0] - points[i - 1][0]
+            dy = points[i + 1][1] - points[i - 1][1]
+        length = math.hypot(dx, dy) or 1.0
+        tangents.append((dx / length, dy / length))
+
+    half = road_width * 0.5
+    # Match make_highway_ribbon placement: geom centred on Z=0, caller shifts.
+    # Here we emit absolute top-only style relative to thickness so callers can
+    # parent beside the road ribbon with the same surface shift.
+    z_top = thickness * 0.5 + z_lift
+    fmt = GeomVertexFormat.getV3n3()
+    vdata = GeomVertexData("sidewalk_ribbon", fmt, Geom.UHStatic)
+    vertex = GeomVertexWriter(vdata, "vertex")
+    normal = GeomVertexWriter(vdata, "normal")
+    tris = GeomTriangles(Geom.UHStatic)
+    n = len(points)
+    row = 0
+
+    for sign in (1.0, -1.0):
+        inner: list[tuple[float, float]] = []
+        outer: list[tuple[float, float]] = []
+        for (x, y), (tx, ty) in zip(points, tangents):
+            nx, ny = -ty, tx
+            inner.append((x + nx * sign * half, y + ny * sign * half))
+            outer.append(
+                (x + nx * sign * (half + walk_width), y + ny * sign * (half + walk_width))
+            )
+        base = row
+        # Per sample: inner then outer (2 verts).
+        for i in range(n):
+            ix, iy = inner[i]
+            ox, oy = outer[i]
+            vertex.addData3(ix, iy, z_top)
+            normal.addData3(0.0, 0.0, 1.0)
+            vertex.addData3(ox, oy, z_top)
+            normal.addData3(0.0, 0.0, 1.0)
+        for i in range(n - 1):
+            # i0=inner_i, i1=outer_i, i2=inner_i+1, i3=outer_i+1
+            i0 = base + 2 * i
+            i1 = i0 + 1
+            i2 = i0 + 2
+            i3 = i0 + 3
+            # CCW from +Z on both sides of the road.
+            if sign >= 0.0:
+                tris.addVertices(i0, i2, i3)
+                tris.addVertices(i0, i3, i1)
+            else:
+                tris.addVertices(i0, i1, i3)
+                tris.addVertices(i0, i3, i2)
+        row = vertex.getWriteRow()
+
+    tris.closePrimitive()
+    geom = Geom(vdata)
+    geom.addPrimitive(tris)
+    node = GeomNode("sidewalk_ribbon")
     node.addGeom(geom)
     return node
 
