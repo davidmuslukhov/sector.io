@@ -21,11 +21,14 @@ from city.mesh import box_instance, make_flat_deck_batch
 # ---------------------------------------------------------------------------
 UNITS_PER_MILE = 42.2
 SECTOR_SIZE = UNITS_PER_MILE
-PILLAR_SPACING = 2.2
+PILLAR_SPACING = 2.2  # unused while dense viaduct pillars are suppressed
 LOOP_CORNER_R = 0.65
 LOOP_CORNER_SEGS = 12
 # Colliders are denser than needed for driving under the L — keep every Nth.
 PILLAR_COLLIDER_STRIDE = 2
+# Dense steel columns under the Loop obscure the street; keep a single
+# landmark pier at Madison & Wells instead of a pillar every ~2.2 units.
+KEEP_SINGLE_PILLAR = True
 
 Z_ELEV = 0.55
 Z_RAIL = 0.57
@@ -87,6 +90,8 @@ LOOP_WELLS = -10.55
 LOOP_WABASH = 2.64
 LOOP_LAKE = 10.55
 LOOP_VAN_BUREN = -21.10
+# Madison (Y=0) × Wells (Loop west leg) — sole retained viaduct pier.
+MADISON_WELLS = (LOOP_WELLS, 0.0)
 
 LINE_COLORS: dict[str, tuple[float, float, float, float]] = {
     "red": (0.89, 0.10, 0.21, 1.0),
@@ -284,14 +289,19 @@ def _add_track_seg(
         for i in range(n_ties):
             t = (i + 0.5) / n_ties
             bucket.ties.append((x0 + ux * length * t, y0 + uy * length * t, z + 0.01, heading))
-        n_pillars = max(1, int(length / PILLAR_SPACING))
-        offset = width * 0.42
-        for i in range(n_pillars + 1):
-            t = i / max(n_pillars, 1)
-            px = x0 + ux * length * t
-            py = y0 + uy * length * t
-            for sign in (-1.0, 1.0):
-                bucket.pillars.append((px + nx * offset * sign, py + ny * offset * sign, z))
+        # Skip the dense twin-column forest under elevated track. A single
+        # Madison & Wells pier is injected in ``build_chicago_cta`` instead.
+        if not KEEP_SINGLE_PILLAR:
+            n_pillars = max(1, int(length / PILLAR_SPACING))
+            offset = width * 0.42
+            for i in range(n_pillars + 1):
+                t = i / max(n_pillars, 1)
+                px = x0 + ux * length * t
+                py = y0 + uy * length * t
+                for sign in (-1.0, 1.0):
+                    bucket.pillars.append(
+                        (px + nx * offset * sign, py + ny * offset * sign, z)
+                    )
     else:
         bucket.ballast.append((x0, y0, x1, y1, width + 0.08, z))
         for sign in (-1.0, 1.0):
@@ -1145,6 +1155,12 @@ def build_chicago_cta(parent: NodePath) -> dict:
     for st in stations:
         key = _sector_key(st["x"], st["y"])
         buckets.setdefault(key, _SectorBucket()).stations.append(st)
+
+    # Sole viaduct pier at Madison & Wells (under the Loop west leg).
+    if KEEP_SINGLE_PILLAR:
+        mx, my = MADISON_WELLS
+        key = _sector_key(mx, my)
+        buckets.setdefault(key, _SectorBucket()).pillars.append((mx, my, Z_ELEV))
 
     # --- Flatten sectors ---
     tiles: list[tuple[float, float, NodePath]] = []

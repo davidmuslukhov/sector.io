@@ -26,7 +26,7 @@ def _phase_colours(local_t: float) -> tuple[str, str]:
 class TrafficLightController:
     """Chicago grid green wave: 12s N–S / 12s E–W with 2s yellow clearance.
 
-    Spatial progression uses ``(abs(X)+abs(Y))*0.015`` quantized into
+    Spatial progression uses ``(X+Y)*0.04`` quantized into
     ``SIGNAL_WAVE_GROUPS`` shared material buckets so flattened meshes still
     animate without per-head NodePaths.
     """
@@ -57,8 +57,7 @@ class TrafficLightController:
     def approach_colour(self, direction: tuple[int, int], *, x: float = 0.0, y: float = 0.0) -> str:
         """Active lens colour for traffic approaching along ``direction``."""
         dx, dy = direction
-        offset = (abs(x) + abs(y)) * 0.015
-        wave = int(offset % SIGNAL_WAVE_GROUPS)
+        wave = int((x + y) * 0.04) % SIGNAL_WAVE_GROUPS
         ns, ew = self._phase_by_wave[wave] or ("green", "red")
         return ns if abs(dy) >= abs(dx) else ew
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from collections.abc import Sequence
 
 from panda3d.core import (
     Geom,
@@ -14,14 +15,20 @@ from panda3d.core import (
     GeomVertexWriter,
     Material,
     NodePath,
+    TransparencyAttrib,
 )
 
 from city.materials import (
     bark_material,
+    brown_material,
     car_material,
     factory_material,
     foliage_material,
     roof_material,
+    sidewalk_material,
+    signal_material,
+    square_lightness,
+    square_material,
     stack_material,
 )
 
@@ -443,24 +450,62 @@ def make_box(
 
 # Shared box Geoms. Keyed by size and which caps are present.
 BOX_TEMPLATES: dict[tuple[float, float, float, bool, bool], NodePath] = {}
-# Chamfered floor slabs (cut corners). Keyed by size + chamfer.
-CHAMFER_BOX_TEMPLATES: dict[tuple[float, float, float, float], NodePath] = {}
+# Chamfered floor slabs (cut corners). Keyed by size + chamfer + vertical tints.
+CHAMFER_BOX_TEMPLATES: dict[
+    tuple[float, float, float, float, tuple[float, float, float], tuple[float, float, float]],
+    NodePath,
+] = {}
 # Wheel cylinders (axis +Y). Keyed by radius, length, segments.
 CYLINDER_TEMPLATES: dict[tuple[float, float, int], NodePath] = {}
-# Vertical cylinders (axis +Z). Keyed by radius, height, segments.
-Z_CYLINDER_TEMPLATES: dict[tuple[float, float, int], NodePath] = {}
+# Vertical cylinders (axis +Z). Keyed by radius, height, segments + tints.
+Z_CYLINDER_TEMPLATES: dict[
+    tuple[float, float, int, tuple[float, float, float], tuple[float, float, float]],
+    NodePath,
+] = {}
 # Cones / spires. Keyed by radius, height, segments.
 CONE_TEMPLATES: dict[tuple[float, float, int], NodePath] = {}
-# Equilateral triangular prisms. Keyed by side, height.
-TRI_PRISM_TEMPLATES: dict[tuple[float, float], NodePath] = {}
+# Equilateral triangular prisms. Keyed by side, height + tints.
+TRI_PRISM_TEMPLATES: dict[
+    tuple[float, float, tuple[float, float, float], tuple[float, float, float]],
+    NodePath,
+] = {}
 # Equilateral triangular pyramids. Keyed by side, height.
 TRI_PYRAMID_TEMPLATES: dict[tuple[float, float], NodePath] = {}
 # Flattened factory buildings. Keyed by plan, height, and bottom z.
 FACTORY_TEMPLATES: dict[tuple[float, float, float, float], NodePath] = {}
+# Soft contact-shadow quads. Keyed by size, alpha, feather.
+SHADOW_QUAD_TEMPLATES: dict[tuple[float, float, float, float], NodePath] = {}
+# Soft contact-shadow discs. Keyed by radius, alpha, segments.
+SHADOW_DISC_TEMPLATES: dict[tuple[float, float, int], NodePath] = {}
 # Flattened car mesh. Copied once per scene.
 CAR_TEMPLATE: NodePath | None = None
 CPD_CRUISER_TEMPLATE: NodePath | None = None
 TREE_TEMPLATE: NodePath | None = None
+STREETLIGHT_TEMPLATE: NodePath | None = None
+
+
+def sky_horizon_fog_color(
+    horizon_cool: tuple[float, float, float],
+    horizon_warm: tuple[float, float, float],
+    glow_strength: float,
+) -> tuple[float, float, float]:
+    """Average horizon RGB so scene fog blends into the sky dome wash.
+
+    Mirrors ``make_sky_dome`` horizon shading averaged over azimuth: the
+    sun-side weight ``(0.5 + 0.5 cos φ)²`` has mean ``0.375``.
+    """
+    sun_avg = 0.375
+    hz = (
+        horizon_cool[0] + (horizon_warm[0] - horizon_cool[0]) * sun_avg,
+        horizon_cool[1] + (horizon_warm[1] - horizon_cool[1]) * sun_avg,
+        horizon_cool[2] + (horizon_warm[2] - horizon_cool[2]) * sun_avg,
+    )
+    glow = sun_avg * glow_strength
+    return (
+        min(1.0, hz[0] + glow),
+        min(1.0, hz[1] + glow * 0.85),
+        min(1.0, hz[2] + glow * 0.45),
+    )
 
 
 def make_sky_dome(
@@ -477,7 +522,8 @@ def make_sky_dome(
     """Upper hemisphere with a zenith→horizon colour wash (no textures).
 
     Horizon warms toward the sun azimuth so the dome reads as daylight, not a
-    flat fill. Cheap: vertex colours only, no textures or shaders.
+    flat fill. Cheap: vertex colours only, no textures or shaders. An extra
+    ring near ``θ ≈ 0.485π`` densifies the horizon blend for fog matching.
     """
     sun_phi = math.radians(sun_phi_deg)
     fmt = GeomVertexFormat.getV3c4()
@@ -515,16 +561,22 @@ def make_sky_dome(
         )
         return row
 
+    # Uniform rings plus a denser horizon blend ring just above the rim.
+    thetas = [(0.5 * math.pi) * (ring / rings) for ring in range(rings + 1)]
+    horizon_blend = 0.485 * math.pi
+    if all(abs(theta - horizon_blend) > 1e-4 for theta in thetas):
+        thetas.append(horizon_blend)
+        thetas.sort()
+
     rows: list[list[int]] = []
-    for ring in range(rings + 1):
-        theta = (0.5 * math.pi) * (ring / rings)
+    for theta in thetas:
         row_idx = [
             vert(theta, (2.0 * math.pi) * (s / sectors))
             for s in range(sectors)
         ]
         rows.append(row_idx)
 
-    for ring in range(rings):
+    for ring in range(len(rows) - 1):
         for s in range(sectors):
             s1 = (s + 1) % sectors
             a = rows[ring][s]
@@ -545,11 +597,16 @@ def make_sky_dome(
 
 # Flattened street-tree variants (foliage colour / crown shape).
 TREE_TEMPLATES: dict[int, NodePath] = {}
+# Flattened house variants. Keyed by (variant, brick lightness).
+HOUSE_TEMPLATES: dict[tuple[int, float], NodePath] = {}
 
 
 def tree_template(variant: int = 0) -> NodePath:
-    """Simple street tree: trunk + stacked canopy. Flattened for copyTo."""
-    key = variant % 3
+    """Simple street tree: trunk + stacked canopy. Flattened for copyTo.
+
+    Five variants: three greens, a wide oak multi-lobe crown, and autumn gold.
+    """
+    key = variant % 5
     cached = TREE_TEMPLATES.get(key)
     if cached is not None:
         return cached
@@ -573,16 +630,130 @@ def tree_template(variant: int = 0) -> NodePath:
         disc2 = z_cylinder_instance(root, 0.5, 0.55, segments=8)
         disc2.setPos(0.0, 0.0, 2.55)
         disc2.setMaterial(leaf, 1)
-    else:
+    elif key == 2:
         cone = cone_instance(root, 1.05, 1.8, segments=10)
         cone.setPos(0.0, 0.0, 1.7)
         cone.setMaterial(leaf, 1)
+    elif key == 3:
+        # Wider oak-style multi-sphere crown.
+        for rx, ry, rz, rad, hz in (
+            (0.0, 0.0, 2.05, 1.05, 0.85),
+            (0.55, 0.2, 2.15, 0.7, 0.65),
+            (-0.5, -0.15, 2.0, 0.65, 0.6),
+            (0.15, -0.55, 2.25, 0.55, 0.55),
+            (-0.1, 0.5, 2.35, 0.5, 0.5),
+        ):
+            lobe = z_cylinder_instance(root, rad, hz, segments=8)
+            lobe.setPos(rx, ry, rz)
+            lobe.setMaterial(leaf, 1)
+    else:
+        # Autumn-gold foliage on a full rounded crown.
+        disc = z_cylinder_instance(root, 0.95, 0.7, segments=10)
+        disc.setPos(0.0, 0.0, 1.95)
+        disc.setMaterial(leaf, 1)
+        disc2 = z_cylinder_instance(root, 0.7, 0.55, segments=8)
+        disc2.setPos(0.25, -0.15, 2.45)
+        disc2.setMaterial(leaf, 1)
+        cone = cone_instance(root, 0.85, 1.1, segments=10)
+        cone.setPos(0.0, 0.0, 2.15)
+        cone.setMaterial(leaf, 1)
+    shadow_r = 1.55 if key == 3 else 1.25
+    shadow = round_shadow_instance(root, radius=shadow_r, alpha=0.35)
+    shadow.setPos(0.0, 0.0, 0.02)
     root.flattenStrong()
     TREE_TEMPLATES[key] = root
     global TREE_TEMPLATE
     if key == 0:
         TREE_TEMPLATE = root
     return root
+
+
+def streetlight_template() -> NodePath:
+    """Cobra streetlight: pole + angled mast + warm emissive lens. Flattened."""
+    global STREETLIGHT_TEMPLATE
+    if STREETLIGHT_TEMPLATE is not None:
+        return STREETLIGHT_TEMPLATE
+
+    root = NodePath("streetlight")
+    static = root.attachNewNode("static")
+    pole_mat = signal_material("pole")
+
+    # Slender vertical pole; origin at the base.
+    pole = z_cylinder_instance(static, 0.05, 4.6, segments=6)
+    pole.setPos(0.0, 0.0, 2.3)
+    pole.setMaterial(pole_mat, 1)
+
+    # Angled mast arm reaches 1.3 units over the roadway (+X local).
+    arm = box_instance(static, 1.3, 0.07, 0.07)
+    arm.setPos(0.62, 0.0, 4.5)
+    arm.setP(-12.0)
+    arm.setMaterial(pole_mat, 1)
+
+    # Luminaire head at the tip.
+    head = box_instance(static, 0.32, 0.2, 0.12)
+    head.setPos(1.22, 0.0, 4.32)
+    head.setMaterial(pole_mat, 1)
+    static.flattenStrong()
+
+    # Downward-facing warm lens stays unflattened so setLightOff sticks.
+    lens = box_instance(root, 0.24, 0.14, 0.04)
+    lens.setName("lens")
+    lens.setPos(1.22, 0.0, 4.24)
+    lens.setMaterial(_emissive_rgba((1.0, 0.88, 0.65), strength=1.2), 1)
+    lens.setLightOff(1)
+
+    STREETLIGHT_TEMPLATE = root
+    return root
+
+
+def _polyline_miters(
+    points: Sequence[tuple[float, float]],
+    max_miter_ratio: float = 2.85,
+) -> list[tuple[float, float, float]]:
+    """Per-vertex left-hand unit normal ``(nx, ny)`` and miter ``scale``.
+
+    Endpoints use the adjacent segment normal with ``scale = 1``. Interior
+    joints use the unit bisector of the incoming/outgoing left normals, scaled
+    so offset width stays true without unbounded spikes at acute bends.
+    """
+    n = len(points)
+    if n == 0:
+        return []
+    if n == 1:
+        return [(0.0, 1.0, 1.0)]
+
+    def seg_left_normal(
+        a: tuple[float, float], b: tuple[float, float]
+    ) -> tuple[float, float]:
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        length = math.hypot(dx, dy) or 1.0
+        tx, ty = dx / length, dy / length
+        return (-ty, tx)
+
+    out: list[tuple[float, float, float]] = []
+    for i in range(n):
+        if i == 0:
+            nx, ny = seg_left_normal(points[0], points[1])
+            out.append((nx, ny, 1.0))
+            continue
+        if i == n - 1:
+            nx, ny = seg_left_normal(points[n - 2], points[n - 1])
+            out.append((nx, ny, 1.0))
+            continue
+        n0 = seg_left_normal(points[i - 1], points[i])
+        n1 = seg_left_normal(points[i], points[i + 1])
+        bx, by = n0[0] + n1[0], n0[1] + n1[1]
+        blen = math.hypot(bx, by)
+        if blen < 1e-8:
+            # Near-180° reversal — bisector vanishes; keep outgoing normal.
+            out.append((n1[0], n1[1], 1.0))
+            continue
+        mx, my = bx / blen, by / blen
+        dot = mx * n1[0] + my * n1[1]
+        scale = 1.0 / max(dot, 1.0 / max_miter_ratio)
+        out.append((mx, my, scale))
+    return out
 
 
 def offset_polyline(
@@ -593,20 +764,8 @@ def offset_polyline(
     if len(points) < 2:
         return list(points)
     out: list[tuple[float, float]] = []
-    for i, (x, y) in enumerate(points):
-        if i == 0:
-            dx = points[1][0] - x
-            dy = points[1][1] - y
-        elif i == len(points) - 1:
-            dx = x - points[i - 1][0]
-            dy = y - points[i - 1][1]
-        else:
-            dx = points[i + 1][0] - points[i - 1][0]
-            dy = points[i + 1][1] - points[i - 1][1]
-        length = math.hypot(dx, dy) or 1.0
-        tx, ty = dx / length, dy / length
-        nx, ny = -ty, tx
-        out.append((x + nx * offset, y + ny * offset))
+    for (x, y), (nx, ny, scale) in zip(points, _polyline_miters(points)):
+        out.append((x + nx * offset * scale, y + ny * offset * scale))
     return out
 
 
@@ -1152,29 +1311,15 @@ def make_highway_ribbon(
     if width <= 0.0 or thickness <= 0.0:
         raise ValueError("ribbon width/thickness must be positive")
 
-    # Per-vertex unit tangents (averaged at interior joints).
-    tangents: list[tuple[float, float]] = []
-    for i, (x, y) in enumerate(points):
-        if i == 0:
-            dx = points[1][0] - x
-            dy = points[1][1] - y
-        elif i == len(points) - 1:
-            dx = x - points[i - 1][0]
-            dy = y - points[i - 1][1]
-        else:
-            dx = points[i + 1][0] - points[i - 1][0]
-            dy = points[i + 1][1] - points[i - 1][1]
-        length = math.hypot(dx, dy) or 1.0
-        tangents.append((dx / length, dy / length))
-
+    miters = _polyline_miters(points)
     half = width / 2.0
     hz = thickness / 2.0
     left: list[tuple[float, float]] = []
     right: list[tuple[float, float]] = []
-    for (x, y), (tx, ty) in zip(points, tangents):
-        nx, ny = -ty, tx
-        left.append((x + nx * half, y + ny * half))
-        right.append((x - nx * half, y - ny * half))
+    for (x, y), (nx, ny, scale) in zip(points, miters):
+        ox, oy = nx * half * scale, ny * half * scale
+        left.append((x + ox, y + oy))
+        right.append((x - ox, y - oy))
 
     fmt = GeomVertexFormat.getV3n3()
     vdata = GeomVertexData("highway_ribbon", fmt, Geom.UHStatic)
@@ -1207,34 +1352,46 @@ def make_highway_ribbon(
     def add_side_wall(
         edge: list[tuple[float, float]], outward: bool
     ) -> None:
-        base = vertex.getWriteRow()
-        for i, (x, y) in enumerate(edge):
-            tx, ty = tangents[i]
-            nx, ny = (-ty, tx) if outward else (ty, -tx)
-            vertex.addData3(x, y, -hz)
-            normal.addData3(nx, ny, 0.0)
-            vertex.addData3(x, y, hz)
-            normal.addData3(nx, ny, 0.0)
+        # One wall quad per centreline segment with that segment's outward
+        # normal — shared vertex normals at miters would flip under BFC.
         for i in range(n - 1):
-            i0 = base + 2 * i
-            i1 = i0 + 1
-            i2 = i0 + 2
-            i3 = i0 + 3
+            x0, y0 = edge[i]
+            x1, y1 = edge[i + 1]
+            dx, dy = x1 - x0, y1 - y0
+            length = math.hypot(dx, dy) or 1.0
+            tx, ty = dx / length, dy / length
+            nx, ny = (-ty, tx) if outward else (ty, -tx)
+            base = vertex.getWriteRow()
+            for x, y, z in (
+                (x0, y0, -hz),
+                (x0, y0, hz),
+                (x1, y1, -hz),
+                (x1, y1, hz),
+            ):
+                vertex.addData3(x, y, z)
+                normal.addData3(nx, ny, 0.0)
             if outward:
-                tris.addVertices(i0, i2, i1)
-                tris.addVertices(i1, i2, i3)
+                tris.addVertices(base, base + 2, base + 1)
+                tris.addVertices(base + 1, base + 2, base + 3)
             else:
-                tris.addVertices(i0, i1, i2)
-                tris.addVertices(i1, i3, i2)
+                tris.addVertices(base, base + 1, base + 2)
+                tris.addVertices(base + 1, base + 3, base + 2)
 
     # Left edge normals point left of travel; right edge must point the other way
     # or the road-facing wall of a thin barrier is back-face culled (see-through).
     add_side_wall(left, outward=True)
     add_side_wall(right, outward=False)
 
-    # End caps.
+    # End caps — use adjacent centreline segment direction (not miter bisector).
     for end_i, invert in ((0, False), (n - 1, True)):
-        tx, ty = tangents[end_i]
+        if end_i == 0:
+            dx = points[1][0] - points[0][0]
+            dy = points[1][1] - points[0][1]
+        else:
+            dx = points[n - 1][0] - points[n - 2][0]
+            dy = points[n - 1][1] - points[n - 2][1]
+        length = math.hypot(dx, dy) or 1.0
+        tx, ty = dx / length, dy / length
         nx, ny = (tx, ty) if invert else (-tx, -ty)
         lx, ly = left[end_i]
         rx, ry = right[end_i]
@@ -1319,14 +1476,29 @@ def sidewalk_gap_discs(
     discs: list[tuple[float, float, float]] = []
     merge = 0.75
     merge2 = merge * merge
+    # Spatial hash for near-duplicate merge — linear scan over 10k+ discs
+    # was O(n²) and dominated highway startup (~25s+).
+    merge_cell = max(merge, 0.25)
+    merge_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
     crossed: set[tuple[int, int]] = set()
 
     def add_disc(x: float, y: float, radius: float) -> None:
-        for i, (dx, dy, dr) in enumerate(discs):
-            if (dx - x) * (dx - x) + (dy - y) * (dy - y) <= merge2:
-                discs[i] = (0.5 * (dx + x), 0.5 * (dy + y), max(dr, radius))
-                return
+        ci = int(math.floor(x / merge_cell))
+        cj = int(math.floor(y / merge_cell))
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                for idx in merge_grid.get((ci + di, cj + dj), ()):
+                    dx, dy, dr = discs[idx]
+                    if (dx - x) * (dx - x) + (dy - y) * (dy - y) <= merge2:
+                        discs[idx] = (
+                            0.5 * (dx + x),
+                            0.5 * (dy + y),
+                            max(dr, radius),
+                        )
+                        return
+        idx = len(discs)
         discs.append((float(x), float(y), float(radius)))
+        merge_grid[(ci, cj)].append(idx)
 
     # Proper crossings only.
     for idx, (ai, _si, ax, ay, bx, by, aux, auy) in enumerate(segs):
@@ -1433,13 +1605,17 @@ def split_deck_segments_around_gaps(
     gaps: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...],
     *,
     min_len: float = 0.08,
+    gap_index: tuple[dict[tuple[int, int], list[int]], float] | None = None,
 ) -> list[tuple[float, float, float, float, float, float]]:
     """Cut road-deck segments so sidewalks stop at intersection curb edges."""
     if not segments:
         return []
     if not gaps:
         return list(segments)
-    grid, cell = _index_gap_discs(gaps)
+    if gap_index is None:
+        grid, cell = _index_gap_discs(gaps)
+    else:
+        grid, cell = gap_index
     out: list[tuple[float, float, float, float, float, float]] = []
     for x0, y0, x1, y1, width, zc in segments:
         local = _gaps_near_aabb(
@@ -1460,6 +1636,8 @@ def split_deck_segments_around_gaps(
 def split_polyline_for_sidewalks(
     points: list[tuple[float, float]] | tuple[tuple[float, float], ...],
     gaps: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...],
+    *,
+    gap_index: tuple[dict[tuple[int, int], list[int]], float] | None = None,
 ) -> list[list[tuple[float, float]]]:
     """Split a centreline into sidewalk runs that stay outside intersection discs."""
     pts = list(points)
@@ -1470,7 +1648,10 @@ def split_polyline_for_sidewalks(
     # Bound the query so city-scale gap lists stay cheap per ribbon.
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
-    grid, cell = _index_gap_discs(gaps)
+    if gap_index is None:
+        grid, cell = _index_gap_discs(gaps)
+    else:
+        grid, cell = gap_index
     local = _gaps_near_aabb(
         gaps,
         grid,
@@ -1639,20 +1820,7 @@ def make_sidewalk_ribbon(
     if road_width <= 0.0 or thickness <= 0.0 or walk_width <= 0.0:
         raise ValueError("sidewalk ribbon dimensions must be positive")
 
-    tangents: list[tuple[float, float]] = []
-    for i, (x, y) in enumerate(points):
-        if i == 0:
-            dx = points[1][0] - x
-            dy = points[1][1] - y
-        elif i == len(points) - 1:
-            dx = x - points[i - 1][0]
-            dy = y - points[i - 1][1]
-        else:
-            dx = points[i + 1][0] - points[i - 1][0]
-            dy = points[i + 1][1] - points[i - 1][1]
-        length = math.hypot(dx, dy) or 1.0
-        tangents.append((dx / length, dy / length))
-
+    miters = _polyline_miters(points)
     half = road_width * 0.5
     # Match make_highway_ribbon placement: geom centred on Z=0, caller shifts.
     # Here we emit absolute top-only style relative to thickness so callers can
@@ -1669,11 +1837,15 @@ def make_sidewalk_ribbon(
     for sign in (1.0, -1.0):
         inner: list[tuple[float, float]] = []
         outer: list[tuple[float, float]] = []
-        for (x, y), (tx, ty) in zip(points, tangents):
-            nx, ny = -ty, tx
-            inner.append((x + nx * sign * half, y + ny * sign * half))
+        for (x, y), (nx, ny, scale) in zip(points, miters):
+            inner.append(
+                (x + nx * sign * half * scale, y + ny * sign * half * scale)
+            )
             outer.append(
-                (x + nx * sign * (half + walk_width), y + ny * sign * (half + walk_width))
+                (
+                    x + nx * sign * (half + walk_width) * scale,
+                    y + ny * sign * (half + walk_width) * scale,
+                )
             )
         base = row
         # Per sample: inner then outer (2 verts).
@@ -1707,6 +1879,38 @@ def make_sidewalk_ribbon(
     return node
 
 
+def make_stripes_batch(
+    quads: list[tuple[float, float, float, float]],
+    z_top: float,
+    name: str = "stripes_batch",
+) -> GeomNode:
+    """Single-sided +Z quads ``(cx, cy, sx, sy)`` in one ``GeomNode``."""
+    fmt = GeomVertexFormat.getV3n3()
+    vdata = GeomVertexData(name, fmt, Geom.UHStatic)
+    vertex = GeomVertexWriter(vdata, "vertex")
+    normal = GeomVertexWriter(vdata, "normal")
+    tris = GeomTriangles(Geom.UHStatic)
+    for cx, cy, sx, sy in quads:
+        hx, hy = sx * 0.5, sy * 0.5
+        base = vertex.getWriteRow()
+        for x, y in (
+            (cx - hx, cy - hy),
+            (cx + hx, cy - hy),
+            (cx + hx, cy + hy),
+            (cx - hx, cy + hy),
+        ):
+            vertex.addData3(x, y, z_top)
+            normal.addData3(0.0, 0.0, 1.0)
+        tris.addVertices(base, base + 1, base + 2)
+        tris.addVertices(base, base + 2, base + 3)
+    tris.closePrimitive()
+    geom = Geom(vdata)
+    geom.addPrimitive(tris)
+    node = GeomNode(name)
+    node.addGeom(geom)
+    return node
+
+
 def box_instance(
     parent: NodePath,
     sx: float,
@@ -1730,12 +1934,20 @@ def chamfer_box_instance(
     sy: float,
     sz: float,
     chamfer: float = 0.35,
+    *,
+    bottom_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    top_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> NodePath:
     """Floor slab with cut corners — breaks the pure extruded-box silhouette."""
-    key = (sx, sy, sz, chamfer)
+    key = (sx, sy, sz, chamfer, bottom_tint, top_tint)
     template = CHAMFER_BOX_TEMPLATES.get(key)
     if template is None:
-        template = NodePath(make_chamfer_box(sx, sy, sz, chamfer=chamfer))
+        template = NodePath(
+            make_chamfer_box(
+                sx, sy, sz, chamfer=chamfer,
+                bottom_tint=bottom_tint, top_tint=top_tint,
+            )
+        )
         CHAMFER_BOX_TEMPLATES[key] = template
     return template.copyTo(parent)
 
@@ -1760,8 +1972,16 @@ def make_chamfer_box(
     sy: float,
     sz: float,
     chamfer: float = 0.35,
+    *,
+    bottom_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    top_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> GeomNode:
-    """Axis-aligned box with 45° corner cuts in plan (octagonal footprint)."""
+    """Axis-aligned box with 45° corner cuts in plan (octagonal footprint).
+
+    Optional ``bottom_tint`` / ``top_tint`` bake a vertical vertex-color
+    gradient (V3n3c4) that multiplies the assigned Material under fixed-function
+    lighting — street-canyon shade at the base, sky bounce at the crown.
+    """
     hx, hy, hz = sx / 2.0, sy / 2.0, sz / 2.0
     c = min(chamfer, hx * 0.45, hy * 0.45)
     # CCW plan ring: start mid-front, walk around with cut corners.
@@ -1775,35 +1995,39 @@ def make_chamfer_box(
         (-hx, hy - c),
         (-hx, -hy + c),
     )
-    fmt = GeomVertexFormat.getV3n3()
+    use_color = bottom_tint != top_tint
+    fmt = (
+        GeomVertexFormat.getV3n3c4() if use_color else GeomVertexFormat.getV3n3()
+    )
     vdata = GeomVertexData("chamfer_box", fmt, Geom.UHStatic)
     vertex = GeomVertexWriter(vdata, "vertex")
     normal = GeomVertexWriter(vdata, "normal")
+    color = GeomVertexWriter(vdata, "color") if use_color else None
     tris = GeomTriangles(Geom.UHStatic)
     n = len(ring)
 
+    def emit(x: float, y: float, z: float, nx: float, ny: float, nz: float) -> int:
+        row = vertex.getWriteRow()
+        vertex.addData3(x, y, z)
+        normal.addData3(nx, ny, nz)
+        if color is not None:
+            tint = bottom_tint if z < 0.0 else top_tint
+            color.addData4(tint[0], tint[1], tint[2], 1.0)
+        return row
+
     # Top fan.
-    top_c = (0.0, 0.0, hz)
     top_i = [0] * n
     for i, (x, y) in enumerate(ring):
-        top_i[i] = vertex.getWriteRow()
-        vertex.addData3(x, y, hz)
-        normal.addData3(0.0, 0.0, 1.0)
-    center_top = vertex.getWriteRow()
-    vertex.addData3(*top_c)
-    normal.addData3(0.0, 0.0, 1.0)
+        top_i[i] = emit(x, y, hz, 0.0, 0.0, 1.0)
+    center_top = emit(0.0, 0.0, hz, 0.0, 0.0, 1.0)
     for i in range(n):
         tris.addVertices(center_top, top_i[i], top_i[(i + 1) % n])
 
     # Bottom fan (CW when viewed from above so normal faces −Z).
     bot_i = [0] * n
     for i, (x, y) in enumerate(ring):
-        bot_i[i] = vertex.getWriteRow()
-        vertex.addData3(x, y, -hz)
-        normal.addData3(0.0, 0.0, -1.0)
-    center_bot = vertex.getWriteRow()
-    vertex.addData3(0.0, 0.0, -hz)
-    normal.addData3(0.0, 0.0, -1.0)
+        bot_i[i] = emit(x, y, -hz, 0.0, 0.0, -1.0)
+    center_bot = emit(0.0, 0.0, -hz, 0.0, 0.0, -1.0)
     for i in range(n):
         tris.addVertices(center_bot, bot_i[(i + 1) % n], bot_i[i])
 
@@ -1816,15 +2040,10 @@ def make_chamfer_box(
         # Renormalize XY normal (sides are vertical).
         length = math.hypot(nx, ny) or 1.0
         nx, ny = nx / length, ny / length
-        base = vertex.getWriteRow()
-        for x, y, z in (
-            (ax, ay, -hz),
-            (bx, by, -hz),
-            (bx, by, hz),
-            (ax, ay, hz),
-        ):
-            vertex.addData3(x, y, z)
-            normal.addData3(nx, ny, 0.0)
+        base = emit(ax, ay, -hz, nx, ny, 0.0)
+        emit(bx, by, -hz, nx, ny, 0.0)
+        emit(bx, by, hz, nx, ny, 0.0)
+        emit(ax, ay, hz, nx, ny, 0.0)
         tris.addVertices(base, base + 1, base + 2)
         tris.addVertices(base, base + 2, base + 3)
 
@@ -1902,12 +2121,20 @@ def z_cylinder_instance(
     radius: float,
     height: float,
     segments: int = 12,
+    *,
+    bottom_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    top_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> NodePath:
     """Vertical cylinder (axis +Z), centred on the origin."""
-    key = (radius, height, segments)
+    key = (radius, height, segments, bottom_tint, top_tint)
     template = Z_CYLINDER_TEMPLATES.get(key)
     if template is None:
-        template = NodePath(make_z_cylinder(radius, height, segments=segments))
+        template = NodePath(
+            make_z_cylinder(
+                radius, height, segments=segments,
+                bottom_tint=bottom_tint, top_tint=top_tint,
+            )
+        )
         Z_CYLINDER_TEMPLATES[key] = template
     return template.copyTo(parent)
 
@@ -1931,45 +2158,58 @@ def make_z_cylinder(
     radius: float,
     height: float,
     segments: int = 12,
+    *,
+    bottom_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    top_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> GeomNode:
-    """Solid cylinder centred on the origin, axis along +Z."""
+    """Solid cylinder centred on the origin, axis along +Z.
+
+    Optional ``bottom_tint`` / ``top_tint`` bake a vertical V3n3c4 gradient.
+    """
     if segments < 5:
         raise ValueError("segments must be at least 5")
     hz = height / 2.0
-    fmt = GeomVertexFormat.getV3n3()
+    use_color = bottom_tint != top_tint
+    fmt = (
+        GeomVertexFormat.getV3n3c4() if use_color else GeomVertexFormat.getV3n3()
+    )
     vdata = GeomVertexData("z_cylinder", fmt, Geom.UHStatic)
     vertex = GeomVertexWriter(vdata, "vertex")
     normal = GeomVertexWriter(vdata, "normal")
+    color = GeomVertexWriter(vdata, "color") if use_color else None
     tris = GeomTriangles(Geom.UHStatic)
+
+    def emit(x: float, y: float, z: float, nx: float, ny: float, nz: float) -> int:
+        row = vertex.getWriteRow()
+        vertex.addData3(x, y, z)
+        normal.addData3(nx, ny, nz)
+        if color is not None:
+            tint = bottom_tint if z < 0.0 else top_tint
+            color.addData4(tint[0], tint[1], tint[2], 1.0)
+        return row
 
     for i in range(segments):
         a0 = (2.0 * math.pi) * (i / segments)
         a1 = (2.0 * math.pi) * ((i + 1) / segments)
         c0, s0 = math.cos(a0), math.sin(a0)
         c1, s1 = math.cos(a1), math.sin(a1)
-        p00 = (radius * c0, radius * s0, -hz)
-        p10 = (radius * c1, radius * s1, -hz)
-        p11 = (radius * c1, radius * s1, hz)
-        p01 = (radius * c0, radius * s0, hz)
         n0 = (c0, s0, 0.0)
         n1 = (c1, s1, 0.0)
-        base = vertex.getWriteRow()
-        for p, n in ((p00, n0), (p10, n1), (p11, n1), (p01, n0)):
-            vertex.addData3(*p)
-            normal.addData3(*n)
+        base = emit(radius * c0, radius * s0, -hz, *n0)
+        emit(radius * c1, radius * s1, -hz, *n1)
+        emit(radius * c1, radius * s1, hz, *n1)
+        emit(radius * c0, radius * s0, hz, *n0)
         tris.addVertices(base, base + 1, base + 2)
         tris.addVertices(base, base + 2, base + 3)
 
     for z, nz in ((-hz, -1.0), (hz, 1.0)):
-        center = vertex.getWriteRow()
-        vertex.addData3(0.0, 0.0, z)
-        normal.addData3(0.0, 0.0, nz)
+        center = emit(0.0, 0.0, z, 0.0, 0.0, nz)
         rim = []
         for i in range(segments):
             a = (2.0 * math.pi) * (i / segments)
-            rim.append(vertex.getWriteRow())
-            vertex.addData3(radius * math.cos(a), radius * math.sin(a), z)
-            normal.addData3(0.0, 0.0, nz)
+            rim.append(
+                emit(radius * math.cos(a), radius * math.sin(a), z, 0.0, 0.0, nz)
+            )
         for i in range(segments):
             j = (i + 1) % segments
             if nz > 0:
@@ -2042,6 +2282,92 @@ def make_cone(
     node = GeomNode("cone")
     node.addGeom(geom)
     return node
+
+
+def house_template(variant: int, brick_lightness: float) -> NodePath:
+    """Flattened brick house. Origin at plan centre; place with ``setPos(x, y, 0)``.
+
+    ``variant`` bits: bit0 hip roof, bit1 chimney, bit2 side garage wing.
+    """
+    brick_key = round(float(brick_lightness), 3)
+    key = (int(variant), brick_key)
+    cached = HOUSE_TEMPLATES.get(key)
+    if cached is not None:
+        return cached
+
+    hip = bool(variant & 1)
+    chimney = bool(variant & 2)
+    garage = bool(variant & 4)
+    body = (2.4, 1.85, 1.85)
+    sx, sy, sz = body
+    brick_mat = brown_material(brick_lightness)
+
+    root = NodePath("house")
+    pad = box_instance(root, sx + 0.25, sy + 0.25, 0.18)
+    pad.setPos(0.0, 0.0, -sz / 2 + 0.08)
+    pad.setMaterial(sidewalk_material(), 1)
+    mass = chamfer_box_instance(root, sx, sy, sz, chamfer=0.22)
+    mass.setPos(0.0, 0.0, 0.0)
+    mass.setMaterial(brick_mat, 1)
+
+    # Door on −Y plus unframed panes on the other faces.
+    depth = 0.05
+    door_h = 1.15
+    door = box_instance(root, 0.55, depth, door_h)
+    door.setPos(0.0, -sy / 2 - depth / 2, -sz / 2 + door_h / 2)
+    door.setMaterial(brown_material(), 1)
+    windows = (
+        (sx / 2 + depth / 2, 0.0, depth, 0.7, 0),
+        (-sx / 2 - depth / 2, 0.0, depth, 0.7, 1),
+        (0.0, sy / 2 + depth / 2, 0.7, depth, 2),
+    )
+    win_h = 0.7
+    for px, py, panel_x, panel_y, level in windows:
+        pane = box_instance(root, panel_x, panel_y, win_h)
+        pane.setPos(px, py, 0.12)
+        pane.setMaterial(square_material(square_lightness(level)), 1)
+
+    porch_y = -sy / 2 - 0.35
+    porch = box_instance(root, 1.5, 0.7, 0.16)
+    porch.setPos(0.0, porch_y, -sz / 2 + 0.1)
+    porch.setMaterial(sidewalk_material(), 1)
+    for side in (-0.55, 0.55):
+        col = z_cylinder_instance(root, 0.07, 1.35, segments=6)
+        col.setPos(side, porch_y, -0.15)
+        col.setMaterial(brick_mat, 1)
+    porch_roof = root.attachNewNode(make_gable_roof(1.7, 0.85, 0.35))
+    porch_roof.setPos(0.0, porch_y, sz / 2 - 0.15)
+    porch_roof.setMaterial(roof_material(), 1)
+
+    if hip:
+        roof = root.attachNewNode(make_pyramid(sx + 0.4, sy + 0.5, 1.15))
+        roof.setPos(0.0, 0.0, sz / 2)
+    else:
+        roof = root.attachNewNode(make_gable_roof(sx + 0.35, sy + 0.45, 1.05))
+        roof.setPos(0.0, 0.0, sz / 2)
+    roof.setMaterial(roof_material(), 1)
+
+    if chimney:
+        pot = z_cylinder_instance(root, 0.16, 0.95, segments=6)
+        pot.setPos(sx * 0.28, sy * 0.05, sz / 2 + 0.85)
+        pot.setMaterial(brown_material(brick_lightness * 0.85), 1)
+
+    if garage:
+        gx = sx / 2 + 0.55
+        wing = chamfer_box_instance(root, 1.1, 1.5, 1.4, chamfer=0.12)
+        wing.setPos(gx, 0.0, -0.15)
+        wing.setMaterial(brick_mat, 1)
+        garage_door = box_instance(root, 0.06, 1.1, 1.05)
+        garage_door.setPos(gx, -0.78, -0.25)
+        garage_door.setMaterial(brown_material(0.45), 1)
+        garage_roof = root.attachNewNode(make_gable_roof(1.3, 1.7, 0.55))
+        garage_roof.setPos(gx, 0.0, 0.55)
+        garage_roof.setH(90.0)
+        garage_roof.setMaterial(roof_material(), 1)
+
+    root.flattenStrong()
+    HOUSE_TEMPLATES[key] = root
+    return root
 
 
 def factory_template(
@@ -2187,6 +2513,10 @@ def car_template() -> NodePath:
         hub.setPos(wx, wy, -0.34)
         hub.setMaterial(trim, 1)
 
+    # Soft baked blob under the tires (no real-time shadow map).
+    shadow = contact_shadow_instance(root, 2.05, 1.1, alpha=0.4)
+    shadow.setPos(0.0, 0.0, -0.50)
+
     body_np.flattenStrong()
     detail.flattenStrong()
 
@@ -2294,6 +2624,12 @@ def cpd_cruiser_template() -> NodePath:
         tire = cylinder_instance(detail, wr, width * 0.18, segments=6)
         tire.setPos(wx, wy, -height * 0.28)
         tire.setMaterial(wheel, 1)
+
+    # Soft baked blob under the tires (no real-time shadow map).
+    shadow = contact_shadow_instance(
+        root, length * 1.2, width * 1.25, alpha=0.4,
+    )
+    shadow.setPos(0.0, 0.0, -height * 0.48)
 
     body_np.flattenStrong()
     detail.flattenStrong()
@@ -2508,8 +2844,17 @@ def _equilateral_xy(side: float) -> tuple[tuple[float, float], tuple[float, floa
     )
 
 
-def make_tri_prism(side: float, height: float) -> GeomNode:
-    """Equilateral triangular prism, centroid at origin, extruded ±height/2 on Z."""
+def make_tri_prism(
+    side: float,
+    height: float,
+    *,
+    bottom_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    top_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> GeomNode:
+    """Equilateral triangular prism, centroid at origin, extruded ±height/2 on Z.
+
+    Optional ``bottom_tint`` / ``top_tint`` bake a vertical V3n3c4 gradient.
+    """
     hz = height / 2.0
     p0, p1, p2 = _equilateral_xy(side)
     bot = ((p0[0], p0[1], -hz), (p1[0], p1[1], -hz), (p2[0], p2[1], -hz))
@@ -2523,10 +2868,14 @@ def make_tri_prism(side: float, height: float) -> GeomNode:
         (bot[2], bot[0], top[0], top[2]),
     )
 
-    fmt = GeomVertexFormat.getV3n3()
+    use_color = bottom_tint != top_tint
+    fmt = (
+        GeomVertexFormat.getV3n3c4() if use_color else GeomVertexFormat.getV3n3()
+    )
     vdata = GeomVertexData("tri_prism", fmt, Geom.UHStatic)
     vertex = GeomVertexWriter(vdata, "vertex")
     normal = GeomVertexWriter(vdata, "normal")
+    color = GeomVertexWriter(vdata, "color") if use_color else None
     tris = GeomTriangles(Geom.UHStatic)
 
     for face in faces:
@@ -2535,6 +2884,9 @@ def make_tri_prism(side: float, height: float) -> GeomNode:
         for corner in face:
             vertex.addData3(*corner)
             normal.addData3(*n)
+            if color is not None:
+                tint = bottom_tint if corner[2] < 0.0 else top_tint
+                color.addData4(tint[0], tint[1], tint[2], 1.0)
         tris.addVertices(start, start + 1, start + 2)
         if len(face) == 4:
             tris.addVertices(start, start + 2, start + 3)
@@ -2586,11 +2938,22 @@ def make_tri_pyramid(side: float, height: float) -> GeomNode:
     return node
 
 
-def tri_prism_instance(parent: NodePath, side: float, height: float) -> NodePath:
-    key = (side, height)
+def tri_prism_instance(
+    parent: NodePath,
+    side: float,
+    height: float,
+    *,
+    bottom_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    top_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> NodePath:
+    key = (side, height, bottom_tint, top_tint)
     template = TRI_PRISM_TEMPLATES.get(key)
     if template is None:
-        template = NodePath(make_tri_prism(side, height))
+        template = NodePath(
+            make_tri_prism(
+                side, height, bottom_tint=bottom_tint, top_tint=top_tint,
+            )
+        )
         TRI_PRISM_TEMPLATES[key] = template
     return template.copyTo(parent)
 
@@ -2638,6 +3001,137 @@ def make_glow_disk(
     node = GeomNode("glow_disk")
     node.addGeom(geom)
     return node
+
+
+def make_contact_shadow(
+    sx: float,
+    sy: float,
+    *,
+    alpha: float = 0.42,
+    feather: float = 0.35,
+    name: str = "contact_shadow",
+) -> GeomNode:
+    """Flat soft contact shadow: opaque-ish core quad + transparent outer skirt."""
+    if sx <= 0.0 or sy <= 0.0:
+        raise ValueError("sx and sy must be positive")
+    feather = max(0.0, min(0.95, feather))
+    fmt = GeomVertexFormat.getV3c4()
+    vdata = GeomVertexData(name, fmt, Geom.UHStatic)
+    vertex = GeomVertexWriter(vdata, "vertex")
+    color_w = GeomVertexWriter(vdata, "color")
+    tris = GeomTriangles(Geom.UHStatic)
+
+    hx, hy = sx * 0.5, sy * 0.5
+    ix, iy = hx * (1.0 - feather), hy * (1.0 - feather)
+    core = (0.02, 0.02, 0.03, alpha)
+    rim = (0.02, 0.02, 0.03, 0.0)
+
+    # Inner core (CCW from +Z), then matching outer skirt corners.
+    for x, y in ((-ix, -iy), (ix, -iy), (ix, iy), (-ix, iy)):
+        vertex.addData3(x, y, 0.0)
+        color_w.addData4(*core)
+    for x, y in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)):
+        vertex.addData3(x, y, 0.0)
+        color_w.addData4(*rim)
+
+    # Core quad.
+    tris.addVertices(0, 1, 2)
+    tris.addVertices(0, 2, 3)
+    # One-ring skirt: outer[i] → outer[i+1] → inner[i+1] → inner[i].
+    for i in range(4):
+        j = (i + 1) % 4
+        o0, o1 = 4 + i, 4 + j
+        i0, i1 = i, j
+        tris.addVertices(o0, o1, i1)
+        tris.addVertices(o0, i1, i0)
+    tris.closePrimitive()
+
+    geom = Geom(vdata)
+    geom.addPrimitive(tris)
+    node = GeomNode(name)
+    node.addGeom(geom)
+    return node
+
+
+def make_round_contact_shadow(
+    radius: float,
+    *,
+    alpha: float = 0.38,
+    segments: int = 12,
+) -> GeomNode:
+    """Soft circular contact shadow (dark centre → transparent rim)."""
+    if radius <= 0.0:
+        raise ValueError("radius must be positive")
+    if segments < 6:
+        raise ValueError("segments must be at least 6")
+    fmt = GeomVertexFormat.getV3c4()
+    vdata = GeomVertexData("round_contact_shadow", fmt, Geom.UHStatic)
+    vertex = GeomVertexWriter(vdata, "vertex")
+    color_w = GeomVertexWriter(vdata, "color")
+    tris = GeomTriangles(Geom.UHStatic)
+
+    center = vertex.getWriteRow()
+    vertex.addData3(0.0, 0.0, 0.0)
+    color_w.addData4(0.02, 0.03, 0.02, alpha)
+    rim: list[int] = []
+    for i in range(segments):
+        ang = (2.0 * math.pi) * (i / segments)
+        rim.append(vertex.getWriteRow())
+        vertex.addData3(radius * math.cos(ang), radius * math.sin(ang), 0.0)
+        color_w.addData4(0.02, 0.03, 0.02, 0.0)
+    for i in range(segments):
+        j = (i + 1) % segments
+        tris.addVertices(center, rim[i], rim[j])
+    tris.closePrimitive()
+
+    geom = Geom(vdata)
+    geom.addPrimitive(tris)
+    node = GeomNode("round_contact_shadow")
+    node.addGeom(geom)
+    return node
+
+
+def _configure_contact_shadow(np: NodePath) -> NodePath:
+    """Alpha, unlit, no depth write — sits cleanly above asphalt/lawn."""
+    np.setTransparency(TransparencyAttrib.MAlpha)
+    np.setLightOff(1)
+    np.setDepthWrite(False)
+    np.setBin("ground", 2)
+    np.setDepthOffset(1)
+    return np
+
+
+def contact_shadow_instance(
+    parent: NodePath,
+    sx: float,
+    sy: float,
+    alpha: float = 0.42,
+    feather: float = 0.35,
+) -> NodePath:
+    """Copy a cached soft rectangular contact shadow into ``parent``."""
+    key = (sx, sy, alpha, feather)
+    template = SHADOW_QUAD_TEMPLATES.get(key)
+    if template is None:
+        template = NodePath(make_contact_shadow(sx, sy, alpha=alpha, feather=feather))
+        SHADOW_QUAD_TEMPLATES[key] = template
+    return _configure_contact_shadow(template.copyTo(parent))
+
+
+def round_shadow_instance(
+    parent: NodePath,
+    radius: float,
+    alpha: float = 0.38,
+    segments: int = 12,
+) -> NodePath:
+    """Copy a cached soft circular contact shadow into ``parent``."""
+    key = (radius, alpha, segments)
+    template = SHADOW_DISC_TEMPLATES.get(key)
+    if template is None:
+        template = NodePath(
+            make_round_contact_shadow(radius, alpha=alpha, segments=segments)
+        )
+        SHADOW_DISC_TEMPLATES[key] = template
+    return _configure_contact_shadow(template.copyTo(parent))
 
 
 def face_normal(

@@ -3534,6 +3534,8 @@ class PlayerCar:
         self._car_speed = 0.0  # signed: + forward, − reverse
         self._speed_limit_kmh = self._SPEED_BASE_KMH
         self._brake_hold_t = 0.0
+        # Winter slip (world units/sec), perpendicular to heading.
+        self._lateral_slip = 0.0
         self._place()
         self._refresh_lamps(braking=False, reversing=False)
 
@@ -3686,6 +3688,9 @@ class PlayerCar:
         steer_right: bool,
         nudge_left: bool = False,
         nudge_right: bool = False,
+        handbrake: bool = False,
+        lateral_grip: float = 1.0,
+        brake_factor: float = 1.0,
     ) -> None:
         if dt <= 0.0:
             return
@@ -3693,6 +3698,9 @@ class PlayerCar:
         speed = self._car_speed
         abs_speed = abs(speed)
         limit_ms = self._max_speed_ms
+        grip = max(0.35, min(1.0, float(lateral_grip)))
+        brake_mul = max(0.35, min(1.0, float(brake_factor)))
+        brake_force = self._BRAKE * brake_mul
 
         steer = (1.0 if steer_left else 0.0) - (1.0 if steer_right else 0.0)
         nudge = (1.0 if nudge_left else 0.0) - (1.0 if nudge_right else 0.0)
@@ -3702,8 +3710,25 @@ class PlayerCar:
             # Reverse: same wheel input, opposite yaw so A still feels "left".
             yaw_sign = -1.0 if speed < 0.0 else 1.0
             rate = self._STEER_RATE if steer else self._NUDGE_RATE
-            turn = (steer or nudge) * yaw_sign * rate * blend * dt
+            # Reduced lateral grip → less turn-in authority on snow.
+            turn = (steer or nudge) * yaw_sign * rate * blend * grip * dt
             self._car_heading += turn
+            if grip < 0.99 and steer:
+                # Feed a little side slip so cornering feels looser.
+                slip_push = (1.0 - grip) * abs_speed * 0.035 * (-steer * yaw_sign)
+                self._lateral_slip += slip_push * dt
+
+        # Spacebar handbrake: scrub speed + exaggerate yaw for winter drifts.
+        if handbrake and abs_speed > 0.4:
+            speed = max(0.0, speed - brake_force * 1.35 * dt) if speed > 0.0 else speed
+            if speed < 0.0:
+                speed = min(0.0, speed + brake_force * 1.35 * dt)
+            if steer:
+                yaw_sign = -1.0 if speed < 0.0 else 1.0
+                self._car_heading += (
+                    steer * yaw_sign * self._STEER_RATE * 1.55 * (2.0 - grip) * dt
+                )
+                self._lateral_slip += steer * yaw_sign * abs_speed * 0.08 * dt
 
         on_road = self._on_road()
         road_scale = 1.0 if on_road else self._OFF_ROAD_SPEED
@@ -3720,46 +3745,57 @@ class PlayerCar:
         if speed < 0.0:
             self._brake_hold_t = self._REVERSE_HOLD
 
-        if gas and not brake:
+        if gas and not brake and not handbrake:
             speed = min(max_speed, speed + self._ACCEL * dt)
-        elif brake and not gas:
+        elif (brake or handbrake) and not gas:
             if speed > 0.0:
-                speed = max(0.0, speed - self._BRAKE * dt)
-            elif self._brake_hold_t >= self._REVERSE_HOLD:
+                speed = max(0.0, speed - brake_force * dt)
+            elif self._brake_hold_t >= self._REVERSE_HOLD and not handbrake:
                 speed = max(-max_reverse, speed - self._ACCEL * dt)
         elif gas and brake:
             # Both pedals: scrub toward a stop.
             if speed > 0.0:
-                speed = max(0.0, speed - self._BRAKE * dt)
+                speed = max(0.0, speed - brake_force * dt)
             elif speed < 0.0:
-                speed = min(0.0, speed + self._BRAKE * dt)
+                speed = min(0.0, speed + brake_force * dt)
         elif speed > max_speed:
             # Limit was lowered under the current speed — brake down to it.
-            speed = max(max_speed, speed - self._BRAKE * dt)
+            speed = max(max_speed, speed - brake_force * dt)
         elif speed > 0.0:
             speed = max(0.0, speed - self._COAST * dt)
         elif speed < 0.0:
             speed = min(0.0, speed + self._COAST * dt)
 
+        # Slip decays with grip; dry pavement kills it quickly.
+        self._lateral_slip *= max(0.0, 1.0 - (2.5 + 10.0 * grip) * dt)
+        if abs(self._lateral_slip) < 1e-4:
+            self._lateral_slip = 0.0
+
         rad = math.radians(self._car_heading)
         fx = math.cos(rad)
         fy = math.sin(rad)
+        # Perpendicular (left of heading) for snow slip.
+        px, py = -fy, fx
         # World-unit velocity for OBB wall-slide (speed is m/s).
         speed_u = speed * _UNITS_PER_M
-        vx = fx * speed_u
-        vy = fy * speed_u
+        slip_u = self._lateral_slip * _UNITS_PER_M
+        vx = fx * speed_u + px * slip_u
+        vy = fy * speed_u + py * slip_u
         hit_nx = 0.0
         hit_ny = 0.0
-        if speed != 0.0:
+        moving = abs(speed_u) > 1e-8 or abs(slip_u) > 1e-8
+        if moving:
             # Speeds are m/s; convert travel into 2× world units.
-            travel = speed_u * dt
+            travel_x = vx * dt
+            travel_y = vy * dt
+            travel = math.hypot(travel_x, travel_y)
             # Substep so thin fences / pillars can't be tunnelled.
             step_len = max(0.01, self._STEP_LEN)
             n_steps = max(
-                1, min(self._MAX_SUBSTEPS, int(math.ceil(abs(travel) / step_len)))
+                1, min(self._MAX_SUBSTEPS, int(math.ceil(travel / step_len)))
             )
-            sx = fx * travel / n_steps
-            sy = fy * travel / n_steps
+            sx = travel_x / n_steps
+            sy = travel_y / n_steps
             for _ in range(n_steps):
                 self._car_pos[0] += sx
                 self._car_pos[1] += sy
@@ -3780,6 +3816,7 @@ class PlayerCar:
         # Rebuild signed m/s speed from slid world velocity (OBB wall-slide).
         if hit_nx or hit_ny:
             speed = (vx * fx + vy * fy) / max(_UNITS_PER_M, 1e-9)
+            self._lateral_slip = (vx * px + vy * py) / max(_UNITS_PER_M, 1e-9)
             facing = 1.0 if speed >= 0.0 else -1.0
             if facing * (fx * hit_nx + fy * hit_ny) < -0.8:
                 speed *= 0.85
@@ -3792,8 +3829,10 @@ class PlayerCar:
         self._car_speed = speed
         self._place()
         reversing = speed < -0.05
-        # S while moving forward / stopped = brake lamps; reverse uses tails too.
-        self._refresh_lamps(braking=brake and not reversing, reversing=reversing)
+        # S / handbrake while moving forward / stopped = brake lamps.
+        self._refresh_lamps(
+            braking=(brake or handbrake) and not reversing, reversing=reversing
+        )
 
     def _refresh_lamps(self, *, braking: bool, reversing: bool) -> None:
         night = bool(getattr(self.app, "_vehicle_lights_on", False))

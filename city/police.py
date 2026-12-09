@@ -1467,23 +1467,35 @@ class PolicePursuitManager:
         # Turn toward target (unwrap).
         delta = (desired_h - cruiser.heading + 180.0) % 360.0 - 180.0
         turn_rate = 160.0  # deg/s
+        # Winter grip from WeatherCycleManager (−22% lateral in blizzard/slush).
+        weather = getattr(self.app, "_weather", None)
+        grip = float(getattr(weather, "lateral_grip", 1.0)) if weather else 1.0
+        brake_factor = float(getattr(weather, "brake_factor", 1.0)) if weather else 1.0
+        grip = max(0.35, min(1.0, grip))
+        brake_factor = max(0.35, min(1.0, brake_factor))
+        turn_rate *= grip
         steer = max(-turn_rate * dt, min(turn_rate * dt, delta))
-        steer += bias_rate * dt
+        steer += bias_rate * dt * grip
         cruiser.heading += steer
         # Grass / off-pavement: same half-speed penalty as the player car.
         if not self._cruiser_on_road(cruiser):
             max_speed *= OFF_ROAD_SPEED
-        # Accelerate / match speed.
+        # Accelerate / match speed (longer braking distance on snow).
+        accel = 6.0
+        decel = 8.0 * brake_factor
         if cruiser.speed < max_speed:
-            cruiser.speed = min(max_speed, cruiser.speed + 6.0 * dt)
+            cruiser.speed = min(max_speed, cruiser.speed + accel * dt)
         else:
-            cruiser.speed = max(max_speed, cruiser.speed - 8.0 * dt)
+            cruiser.speed = max(max_speed, cruiser.speed - decel * dt)
         rad = math.radians(cruiser.heading)
-        step = cruiser.speed * dt
-        cruiser.vx = math.cos(rad) * cruiser.speed
-        cruiser.vy = math.sin(rad) * cruiser.speed
-        cruiser.pos[0] += math.cos(rad) * step
-        cruiser.pos[1] += math.sin(rad) * step
+        # Mild side slip on snow so chase turns read as wintry.
+        slip = (1.0 - grip) * cruiser.speed * 0.12 * (1.0 if abs(steer) > 1e-4 else 0.0)
+        fx, fy = math.cos(rad), math.sin(rad)
+        lx, ly = -fy, fx
+        cruiser.vx = fx * cruiser.speed + lx * slip
+        cruiser.vy = fy * cruiser.speed + ly * slip
+        cruiser.pos[0] += cruiser.vx * dt
+        cruiser.pos[1] += cruiser.vy * dt
 
     def _separate_static(self, cruiser: PoliceCruiser) -> None:
         box = cruiser.obb()

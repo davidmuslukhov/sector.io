@@ -24,7 +24,12 @@ from panda3d.core import (
 
 from city.collision2d import register_building, register_pillar
 from city.materials import rgba_material
-from city.mesh import box_instance, make_glow_disk, z_cylinder_instance
+from city.mesh import (
+    box_instance,
+    flat_deck_surface_z,
+    make_glow_disk,
+    z_cylinder_instance,
+)
 
 if TYPE_CHECKING:
     from city.app import CityApp
@@ -56,8 +61,13 @@ COLUMN_R = 0.018
 PILLAR_COLLIDER_R = 0.025
 TRIGGER_R = 0.34
 HOLO_Z = 0.42
-POOL_Z = 0.038
-APRON_Z = 0.006
+# Relative lifts above the drivable apron top (matched to arterial asphalt).
+APRON_H = 0.010
+APRON_LIFT = 0.001  # tiny lift so the pad clears the road card without a step
+POOL_LIFT = 0.003
+ISLAND_H = 0.05
+# Default arterial hierarchy offset (calibrate_chicago_2x.ARTERIAL_Z).
+ARTERIAL_Z_OFFSET = 0.02
 
 COOLDOWN_SEC = 25.0
 REPAIR_FX_SEC = 0.6
@@ -208,11 +218,16 @@ def _build_station_mesh(
     parent: NodePath,
     site: StationSite,
     night_parent: NodePath,
+    *,
+    grade_z: float,
 ) -> dict[str, Any]:
-    """Assemble one nfs_repair_station at ``site`` (seated at Z = 0)."""
+    """Assemble one nfs_repair_station; apron top matches arterial asphalt Z."""
     root = parent.attachNewNode(f"nfs_repair_station-{site.key}")
     root.setPos(site.cx, site.cy, 0.0)
     root.setH(site.heading)
+
+    # Drivable deck — flush with the road the player is already on.
+    deck_z = grade_z + APRON_LIFT
 
     apron_mat = rgba_material(APRON_RGBA)
     steel_mat = rgba_material(STEEL_RGBA)
@@ -220,43 +235,44 @@ def _build_station_mesh(
     glass_mat = _emissive(GLASS_RGBA[:3], strength=0.85)
     neon_mat = _emissive(NEON_READY[:3], strength=1.4)
 
-    # Forecourt apron
-    apron = box_instance(root, STATION_W, STATION_D, 0.012, top=True, bottom=False)
-    apron.setPos(0.0, 0.0, APRON_Z)
+    # Forecourt apron (top face == deck_z)
+    apron = box_instance(root, STATION_W, STATION_D, APRON_H, top=True, bottom=False)
+    apron.setPos(0.0, 0.0, deck_z - APRON_H * 0.5)
     apron.setMaterial(apron_mat, 1)
 
     # Two pump islands flanking the drive-through lanes (local Y)
     island_ys = (-LANE_W * 0.55, LANE_W * 0.55)
     island_nodes: list[NodePath] = []
     for iy in island_ys:
-        island = box_instance(root, ISLAND_D, ISLAND_W, 0.05)
-        island.setPos(0.0, iy, 0.03)
+        island = box_instance(root, ISLAND_D, ISLAND_W, ISLAND_H)
+        island.setPos(0.0, iy, deck_z + ISLAND_H * 0.5)
         island.setMaterial(steel_mat, 1)
         island_nodes.append(island)
         # Pump body
         pump = box_instance(root, 0.03, 0.03, 0.09)
-        pump.setPos(0.0, iy, 0.08)
+        pump.setPos(0.0, iy, deck_z + ISLAND_H + 0.045)
         pump.setMaterial(steel_mat, 1)
 
     # Convenience store kiosk — back corner of the lot (local −X, +Y)
     kx = -(STATION_W * 0.5 - KIOSK_W * 0.5 - 0.02)
     ky = STATION_D * 0.5 - KIOSK_D * 0.5 - 0.02
     kiosk = box_instance(root, KIOSK_W, KIOSK_D, KIOSK_H)
-    kiosk.setPos(kx, ky, KIOSK_H * 0.5)
+    kiosk.setPos(kx, ky, deck_z + KIOSK_H * 0.5)
     kiosk.setMaterial(kiosk_mat, 1)
     # Illuminated glass display windows
     win_front = box_instance(root, 0.008, KIOSK_D * 0.7, KIOSK_H * 0.55)
-    win_front.setPos(kx + KIOSK_W * 0.5 + 0.002, ky, KIOSK_H * 0.55)
+    win_front.setPos(kx + KIOSK_W * 0.5 + 0.002, ky, deck_z + KIOSK_H * 0.55)
     win_front.setMaterial(glass_mat, 1)
     win_front.setLightOff(1)
     win_side = box_instance(root, KIOSK_W * 0.7, 0.008, KIOSK_H * 0.55)
-    win_side.setPos(kx, ky + KIOSK_D * 0.5 + 0.002, KIOSK_H * 0.55)
+    win_side.setPos(kx, ky + KIOSK_D * 0.5 + 0.002, deck_z + KIOSK_H * 0.55)
     win_side.setMaterial(glass_mat, 1)
     win_side.setLightOff(1)
 
-    # Canopy roof + 4 slim columns
+    # Canopy roof + 4 slim columns (heights relative to the deck)
+    canopy_z = deck_z + CANOPY_Z
     canopy = box_instance(root, CANOPY_W, CANOPY_D, CANOPY_H)
-    canopy.setPos(0.06, -0.04, CANOPY_Z)
+    canopy.setPos(0.06, -0.04, canopy_z)
     canopy.setMaterial(steel_mat, 1)
 
     col_hx = CANOPY_W * 0.5 - 0.03
@@ -267,18 +283,19 @@ def _build_station_mesh(
         (0.06 - col_hx, -0.04 + col_hy),
         (0.06 + col_hx, -0.04 + col_hy),
     )
+    col_h = max(0.05, CANOPY_Z - 0.01)
     for i, (px, py) in enumerate(col_positions):
-        col = z_cylinder_instance(root, COLUMN_R, CANOPY_Z - 0.01, segments=8)
-        col.setPos(px, py, (CANOPY_Z - 0.01) * 0.5)
+        col = z_cylinder_instance(root, COLUMN_R, col_h, segments=8)
+        col.setPos(px, py, deck_z + col_h * 0.5)
         col.setMaterial(steel_mat, 1)
 
     # Neon trim band around canopy edge
     neon_root = root.attachNewNode("neon-trim")
     trim_pieces = (
-        (CANOPY_W + 0.01, 0.012, 0.012, 0.06, -0.04, CANOPY_Z + 0.01),
-        (CANOPY_W + 0.01, 0.012, 0.012, 0.06, -0.04, CANOPY_Z - CANOPY_H * 0.5),
-        (0.012, CANOPY_D + 0.01, 0.012, 0.06 - CANOPY_W * 0.5, -0.04, CANOPY_Z + 0.01),
-        (0.012, CANOPY_D + 0.01, 0.012, 0.06 + CANOPY_W * 0.5, -0.04, CANOPY_Z + 0.01),
+        (CANOPY_W + 0.01, 0.012, 0.012, 0.06, -0.04, canopy_z + 0.01),
+        (CANOPY_W + 0.01, 0.012, 0.012, 0.06, -0.04, canopy_z - CANOPY_H * 0.5),
+        (0.012, CANOPY_D + 0.01, 0.012, 0.06 - CANOPY_W * 0.5, -0.04, canopy_z + 0.01),
+        (0.012, CANOPY_D + 0.01, 0.012, 0.06 + CANOPY_W * 0.5, -0.04, canopy_z + 0.01),
     )
     neon_parts: list[NodePath] = []
     for sx, sy, sz, px, py, pz in trim_pieces:
@@ -292,7 +309,7 @@ def _build_station_mesh(
     # Additive light pool under canopy (night boost parent)
     pool = NodePath(make_glow_disk(0.28, POOL_RGBA, segments=10))
     pool.reparentTo(night_parent)
-    pool.setPos(site.cx, site.cy, POOL_Z)
+    pool.setPos(site.cx, site.cy, deck_z + POOL_LIFT)
     pool.setH(site.heading)
     pool.setLightOff(1)
     pool.setAttrib(
@@ -305,8 +322,9 @@ def _build_station_mesh(
     pool.setDepthWrite(False)
 
     # Floating holographic beacon
+    holo_z = deck_z + HOLO_Z
     holo = _build_hologram(root)
-    holo.setPos(0.06, -0.04, HOLO_Z)
+    holo.setPos(0.06, -0.04, holo_z)
 
     # Collision: kiosk building + 4 canopy posts only — lanes stay open.
     kiosk_wx, kiosk_wy = _local_to_world(kx, ky, site.cx, site.cy, site.heading)
@@ -330,8 +348,10 @@ def _build_station_mesh(
         "neon_root": neon_root,
         "neon_parts": neon_parts,
         "holo": holo,
+        "holo_z": holo_z,
         "pool": pool,
         "canopy": canopy,
+        "deck_z": deck_z,
     }
 
 
@@ -343,6 +363,8 @@ class RepairStation:
     neon_parts: list[NodePath]
     holo: NodePath
     pool: NodePath
+    holo_z: float = HOLO_Z
+    deck_z: float = 0.0
     cooldown_timer: float = 0.0
     flash_t: float = 0.0
 
@@ -481,9 +503,9 @@ class RepairStationSystem:
         self._holo_spin = (self._holo_spin + dt * 95.0) % 360.0
         for station in self.stations:
             station.holo.setH(self._holo_spin)
-            # Gentle bob
+            # Gentle bob above the deck-relative hologram height.
             bob = 0.012 * math.sin(self._holo_spin * 0.04 + hash(station.site.key) % 7)
-            station.holo.setZ(HOLO_Z + bob)
+            station.holo.setZ(station.holo_z + bob)
             if not station.ready and station.flash_t <= 0.0:
                 # Keep cooldown look dimmed
                 pass
@@ -542,16 +564,28 @@ class RepairStationSystem:
         return best
 
 
-def build_repair_stations(parent: NodePath) -> dict[str, Any]:
-    """Bake all NFS repair stations. Call after housing / downtown so voids apply."""
+def build_repair_stations(
+    parent: NodePath,
+    *,
+    road_z: float = 0.0,
+    road_thickness: float = 0.1,
+    z_offset: float = ARTERIAL_Z_OFFSET,
+) -> dict[str, Any]:
+    """Bake all NFS repair stations. Call after housing / downtown so voids apply.
+
+    Apron tops sit on the same ``flat_deck_surface_z`` grade the player car uses
+    for arterial asphalt, so drive-through lanes are level with the road.
+    """
     root = parent.attachNewNode("nfs_repair_stations")
     night = root.attachNewNode("nfs_repair_night_glow")
     night.setLightOff(1)
     night.hide()
 
+    grade_z = flat_deck_surface_z(road_z + z_offset, road_thickness, top_only=True)
+
     stations: list[RepairStation] = []
     for site in station_sites():
-        built = _build_station_mesh(root, site, night)
+        built = _build_station_mesh(root, site, night, grade_z=grade_z)
         stations.append(
             RepairStation(
                 site=site,
@@ -560,6 +594,8 @@ def build_repair_stations(parent: NodePath) -> dict[str, Any]:
                 neon_parts=built["neon_parts"],
                 holo=built["holo"],
                 pool=built["pool"],
+                holo_z=float(built["holo_z"]),
+                deck_z=float(built["deck_z"]),
             )
         )
 

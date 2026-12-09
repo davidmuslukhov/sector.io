@@ -5,7 +5,8 @@ Chicagoland suburbs spread detached ranch / split-level / colonial / bungalow
 stock with wide lawns. Airport and civic-park voids stay clear. House bodies are stamped from
 shared templates then ``flattenStrong``'d per mile-sector. Stoops, dormers,
 garages, and driveways sit under an LODNode that drops past 450 units.
-Suburban mile-sectors stream in as the camera approaches so startup stays light.
+Most residential mile-sectors stream in as the camera approaches so startup
+stays light; only a ~2 mi eager box around State & Madison bakes at open.
 """
 
 from __future__ import annotations
@@ -142,13 +143,16 @@ STREAM_BUDGET_S = 0.0035  # soft fill budget; flatten always yields the frame
 STREAM_PREFETCH = SECTOR_SIZE * 1.65  # start baking before the sector is in view
 STREAM_FLATTEN_EVERY = 10  # smaller chunks so each flatten stays short
 
-# Startup builds the dense inner box; suburban mile-sectors stream on approach.
-HOUSING_BUILD_X0 = ZONE1_X0
-HOUSING_BUILD_X1 = ZONE1_X1
-HOUSING_BUILD_Y0 = ZONE1_Y0
-HOUSING_BUILD_Y1 = ZONE1_Y1
+# Eager bake around State & Madison (~2 mi). The rest of Zone 1 + suburbs
+# stream via ensure_housing_sectors — baking all ~100k Zone 1 houses blocked
+# the window for a minute-plus on open.
+_HOUSING_EAGER_R = 2.0 * UNITS_PER_MILE  # 84.4
+HOUSING_BUILD_X0 = -_HOUSING_EAGER_R
+HOUSING_BUILD_X1 = 16.0
+HOUSING_BUILD_Y0 = -_HOUSING_EAGER_R
+HOUSING_BUILD_Y1 = _HOUSING_EAGER_R
 
-# Full residential plate used for deferred suburban sector discovery.
+# Full residential plate used for deferred sector discovery (Zone 1 remainder + suburbs).
 SUBURB_BUILD_X0, SUBURB_BUILD_X1 = RES_X0, RES_X1
 SUBURB_BUILD_Y0, SUBURB_BUILD_Y1 = RES_Y0, RES_Y1
 
@@ -1876,10 +1880,11 @@ def build_chicago_housing(
 ) -> tuple[list[tuple[float, float, NodePath]], list[tuple[float, float, NodePath]]]:
     """Generate residential fabric. Returns ``(sector_tiles, [])``.
 
-    Zone 1 (dense inner city) bakes at startup. Suburban mile-sectors outside
-    the city borders are catalogued and streamed via :func:`ensure_housing_sectors`
-    as the camera approaches — each sector is ``flattenStrong``'d and detail sits
-    under an LODNode that drops past ``DETAIL_LOD_FAR``.
+    A small eager box around State & Madison bakes at startup. The rest of the
+    residential plate (outer Zone 1 + suburbs) is catalogued and streamed via
+    :func:`ensure_housing_sectors` as the camera approaches — each sector is
+    ``flattenStrong``'d and detail sits under an LODNode that drops past
+    ``DETAIL_LOD_FAR``.
     """
     del plan  # roads come from arterials; plan kept for API symmetry with signals
     roads = _RoadIndex(arterials)
@@ -1888,12 +1893,12 @@ def build_chicago_housing(
     pool = root.attachNewNode("templates")
     _ensure_templates(pool)
 
-    # Startup: dense Zone 1 box only.
+    # Startup: near-spawn eager box only (not the full Zone 1 plate).
     startup_cells = _collect_cells(
         HOUSING_BUILD_X0, HOUSING_BUILD_X1, HOUSING_BUILD_Y0, HOUSING_BUILD_Y1
     )
 
-    # Deferred: full suburban plate minus sectors already covered by startup.
+    # Deferred: everything else on the residential plate (Zone 1 remainder + suburbs).
     all_cells = _collect_cells(
         SUBURB_BUILD_X0, SUBURB_BUILD_X1, SUBURB_BUILD_Y0, SUBURB_BUILD_Y1
     )
@@ -1901,13 +1906,12 @@ def build_chicago_housing(
     for key, cells in all_cells.items():
         if key in startup_cells:
             continue
-        # Only defer true suburban (or outer-city fringe) sectors.
         sx, sy = key
         cx = (sx + 0.5) * SECTOR_SIZE
         cy = (sy + 0.5) * SECTOR_SIZE
-        zone = _zone_of(cx, cy)
-        if zone in ("suburb", "outer", "blend"):
-            pending[key] = cells
+        if _zone_of(cx, cy) == "none":
+            continue
+        pending[key] = cells
 
     total_houses = 0
     body_tiles: list[tuple[float, float, NodePath]] = []

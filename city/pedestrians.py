@@ -51,8 +51,10 @@ SIDEWALK_PAD = SIDEWALK_WALK_WIDTH * 0.5
 CURB_Z = SIDEWALK_Z_LIFT
 FOLLOW_GAP = 0.38
 CROSS_CHANCE = 0.14
-# Surface streets only — no expressways / freeways.
-_WALK_LAYERS = frozenset({"arterial", "collector", "minor"})
+# Arterials + collectors only. Minor-grid paths exploded to ~90k directed
+# segments and dominated traffic init; the 72-slot pool never needed them.
+# Visual curb sidewalks on minors still come from CityApp highway mesh.
+_WALK_LAYERS = frozenset({"arterial", "collector"})
 
 # ---- Speeds (world u/s) ----
 SPEED_WALK = (0.32, 0.48)
@@ -367,7 +369,8 @@ class PedestrianManager:
         gaps = getattr(self.app, "_sidewalk_gaps", None)
         if gaps is None:
             gaps = sidewalk_gap_discs(arterials)
-        gap_grid, gap_cell = _index_gap_discs(gaps) if gaps else ({}, 8.0)
+        gap_index = _index_gap_discs(gaps) if gaps else ({}, 8.0)
+        gap_grid, gap_cell = gap_index
 
         for arterial in arterials:
             layer = str(arterial.get("layer", "arterial"))
@@ -379,8 +382,8 @@ class PedestrianManager:
             width = float(arterial.get("width", 0.55))
             name = str(arterial.get("name") or arterial.get("id") or "").lower()
             offset = width * 0.5 + SIDEWALK_PAD
-            min_len = 0.25 if layer == "minor" else 0.4
-            pieces = split_polyline_for_sidewalks(pts, gaps)
+            min_len = 0.4
+            pieces = split_polyline_for_sidewalks(pts, gaps, gap_index=gap_index)
             for piece in pieces:
                 for i in range(len(piece) - 1):
                     ax, ay = piece[i]
@@ -446,24 +449,42 @@ class PedestrianManager:
         self._stitch_corners()
 
     def _stitch_corners(self, radius: float = 0.55) -> None:
-        """Link nearby sidewalk endpoints so walkers can turn between streets."""
+        """Link nearby sidewalk endpoints so walkers can turn between streets.
+
+        Spatial hash — a naive ends×starts scan is O(n²) and hung startup on
+        the Chicago minor grid (tens of thousands of quantized keys).
+        """
         starts = list(self._out_by_start.keys())
+        if not starts:
+            return
+        cell = max(radius, 0.25)
+        grid: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+        for sk in starts:
+            grid[(int(math.floor(sk[0] / cell)), int(math.floor(sk[1] / cell)))].append(
+                sk
+            )
         r2 = radius * radius
         ends = {seg.end_key for seg in self.segments}
         for ek in ends:
-            for sk in starts:
-                if sk == ek:
-                    continue
-                dx = sk[0] - ek[0]
-                dy = sk[1] - ek[1]
-                if dx * dx + dy * dy > r2:
-                    continue
-                dest = self._out_by_start[ek]
-                seen = set(dest)
-                for sid in self._out_by_start[sk]:
-                    if sid not in seen:
-                        dest.append(sid)
-                        seen.add(sid)
+            i0 = int(math.floor((ek[0] - radius) / cell))
+            i1 = int(math.floor((ek[0] + radius) / cell))
+            j0 = int(math.floor((ek[1] - radius) / cell))
+            j1 = int(math.floor((ek[1] + radius) / cell))
+            dest = self._out_by_start[ek]
+            seen = set(dest)
+            for ci in range(i0, i1 + 1):
+                for cj in range(j0, j1 + 1):
+                    for sk in grid.get((ci, cj), ()):
+                        if sk == ek:
+                            continue
+                        dx = sk[0] - ek[0]
+                        dy = sk[1] - ek[1]
+                        if dx * dx + dy * dy > r2:
+                            continue
+                        for sid in self._out_by_start[sk]:
+                            if sid not in seen:
+                                dest.append(sid)
+                                seen.add(sid)
 
     def _add_directed(
         self,

@@ -36,54 +36,57 @@ BLOCK_SHADES = (
 
 def block_material(lightness: float = 1.0) -> Material:
     """Reflective dark glass-blue facade for towers."""
-    cached = _BLOCK_MATERIALS.get(lightness)
+    key = round(float(lightness), 3)
+    cached = _BLOCK_MATERIALS.get(key)
     if cached is not None:
         return cached
     # Deep curtain-wall glass: dark blue body, bright specular highlights.
-    ambient = tuple(channel * lightness for channel in (0.04, 0.08, 0.16))
-    diffuse = tuple(channel * lightness for channel in (0.1, 0.2, 0.38))
-    specular = tuple(channel * lightness for channel in (0.4, 0.55, 0.8))
+    ambient = tuple(channel * key for channel in (0.04, 0.08, 0.16))
+    diffuse = tuple(channel * key for channel in (0.1, 0.2, 0.38))
+    specular = tuple(channel * key for channel in (0.4, 0.55, 0.8))
     material = Material()
     material.setAmbient((*ambient, 1))
     material.setDiffuse((*diffuse, 1))
     material.setSpecular((*specular, 1))
     material.setShininess(96)
-    _BLOCK_MATERIALS[lightness] = material
+    _BLOCK_MATERIALS[key] = material
     return material
 
 
 def concrete_material(lightness: float = 1.0) -> Material:
     """Matte concrete for highway barriers, fences, and piers."""
-    cached = _CONCRETE_MATERIALS.get(lightness)
+    key = round(float(lightness), 3)
+    cached = _CONCRETE_MATERIALS.get(key)
     if cached is not None:
         return cached
     # Slightly brighter so thin walls still read as solid under side lighting.
-    ambient = tuple(channel * lightness for channel in (0.34, 0.33, 0.31))
-    diffuse = tuple(channel * lightness for channel in (0.72, 0.7, 0.66))
-    specular = tuple(channel * lightness for channel in (0.12, 0.12, 0.11))
+    ambient = tuple(channel * key for channel in (0.34, 0.33, 0.31))
+    diffuse = tuple(channel * key for channel in (0.72, 0.7, 0.66))
+    specular = tuple(channel * key for channel in (0.12, 0.12, 0.11))
     material = Material()
     material.setAmbient((*ambient, 1))
     material.setDiffuse((*diffuse, 1))
     material.setSpecular((*specular, 1))
     material.setShininess(6)
-    _CONCRETE_MATERIALS[lightness] = material
+    _CONCRETE_MATERIALS[key] = material
     return material
 
 
 def factory_material(lightness: float = 1.0) -> Material:
     """Dark industrial brown for factory halls."""
-    cached = _FACTORY_MATERIALS.get(lightness)
+    key = round(float(lightness), 3)
+    cached = _FACTORY_MATERIALS.get(key)
     if cached is not None:
         return cached
-    ambient = tuple(channel * lightness for channel in (0.12, 0.06, 0.035))
-    diffuse = tuple(channel * lightness for channel in (0.28, 0.14, 0.08))
-    specular = tuple(channel * lightness for channel in (0.06, 0.04, 0.03))
+    ambient = tuple(channel * key for channel in (0.12, 0.06, 0.035))
+    diffuse = tuple(channel * key for channel in (0.28, 0.14, 0.08))
+    specular = tuple(channel * key for channel in (0.06, 0.04, 0.03))
     material = Material()
     material.setAmbient((*ambient, 1))
     material.setDiffuse((*diffuse, 1))
     material.setSpecular((*specular, 1))
     material.setShininess(4)
-    _FACTORY_MATERIALS[lightness] = material
+    _FACTORY_MATERIALS[key] = material
     return material
 
 
@@ -133,9 +136,10 @@ _FOLIAGE_VARIANTS: dict[int, Material] = {}
 def foliage_material(variant: int = 0) -> Material:
     """Tree canopy — a touch darker/richer than lawn turf.
 
-    ``variant`` picks among a few greens so a street of trees isn't identical.
+    ``variant`` picks among greens (0–3) plus a warm autumn-gold (4) so a
+    street of trees isn't identical.
     """
-    key = variant % 3
+    key = variant % 5
     cached = _FOLIAGE_VARIANTS.get(key)
     if cached is not None:
         return cached
@@ -143,13 +147,21 @@ def foliage_material(variant: int = 0) -> Material:
         ((0.08, 0.16, 0.05), (0.18, 0.38, 0.12)),
         ((0.07, 0.15, 0.06), (0.16, 0.36, 0.14)),
         ((0.1, 0.15, 0.04), (0.22, 0.36, 0.1)),
+        # Deeper oak green for the wide multi-lobe crown.
+        ((0.06, 0.12, 0.04), (0.14, 0.32, 0.1)),
+        # Warm autumn gold.
+        ((0.28, 0.14, 0.03), (0.78, 0.48, 0.12)),
     )
     ambient, diffuse = looks[key]
     material = Material()
     material.setAmbient((*ambient, 1))
     material.setDiffuse((*diffuse, 1))
-    material.setSpecular((0.05, 0.08, 0.04, 1))
-    material.setShininess(4)
+    if key == 4:
+        material.setSpecular((0.12, 0.08, 0.03, 1))
+        material.setShininess(6)
+    else:
+        material.setSpecular((0.05, 0.08, 0.04, 1))
+        material.setShininess(4)
     _FOLIAGE_VARIANTS[key] = material
     # Keep the no-arg cache pointing at variant 0 for older call sites.
     global _FOLIAGE_MATERIAL
@@ -298,19 +310,20 @@ def square_lightness(index: int) -> float:
 
 def brown_material(lightness: float = 1.0) -> Material:
     """Weathered wood / brick. ``lightness`` 1 matches the door; lower is darker."""
-    cached = _BROWN_MATERIALS.get(lightness)
+    key = round(float(lightness), 3)
+    cached = _BROWN_MATERIALS.get(key)
     if cached is not None:
         return cached
     # Slightly redder brick so houses separate from concrete towers.
-    ambient = tuple(channel * lightness for channel in (0.24, 0.13, 0.09))
-    diffuse = tuple(channel * lightness for channel in (0.48, 0.28, 0.18))
-    specular = tuple(channel * lightness for channel in (0.1, 0.07, 0.05))
+    ambient = tuple(channel * key for channel in (0.24, 0.13, 0.09))
+    diffuse = tuple(channel * key for channel in (0.48, 0.28, 0.18))
+    specular = tuple(channel * key for channel in (0.1, 0.07, 0.05))
     material = Material()
     material.setAmbient((*ambient, 1))
     material.setDiffuse((*diffuse, 1))
     material.setSpecular((*specular, 1))
     material.setShininess(5)
-    _BROWN_MATERIALS[lightness] = material
+    _BROWN_MATERIALS[key] = material
     return material
 
 

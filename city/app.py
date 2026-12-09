@@ -37,8 +37,9 @@ from city.downtown_highrises import build_downtown_highrises
 from city.minimap import MinimapSystem
 from city.police import PolicePursuitManager
 from city.pedestrians import PedestrianManager
-from city.traffic import CivilianTrafficManager
+from city.traffic import TrafficManager
 from city.chicago_street_names import highway_label
+from city.weather import WeatherCycleManager
 from city.districts import (
     CITY_CENTRE_BLOCKS,
     DISTRICT_DEFS as _DISTRICT_DEFS_RAW,
@@ -56,6 +57,7 @@ from city.materials import (
 )
 from city.mesh import (
     _dist2_point_segment,
+    _index_gap_discs,
     box_instance,
     flat_deck_surface_z,
     make_flat_deck_batch,
@@ -209,6 +211,7 @@ class CityApp(ShowBase):
         self._build_traffic(plan, arterials, road_top)
         self._setup_camera(plan, road_z)
         self._setup_hud()
+        self._setup_weather()
         self._bind_controls()
 
     def _build_neighborhoods(self, plan) -> None:
@@ -526,6 +529,8 @@ class CityApp(ShowBase):
         # block edges — never fills the intersection pad.
         walk_gaps = sidewalk_gap_discs(arterials)
         self._sidewalk_gaps = walk_gaps
+        # Index once — rebuilding per minor tile was ~9s of highway startup.
+        walk_gap_index = _index_gap_discs(walk_gaps) if walk_gaps else None
         self._minor_tiles: list[tuple[float, float, object]] = []
         for (tx, ty), segs in minor_tiles.items():
             # Tile root owns asphalt + sidewalks so LOD show/hide stays in sync.
@@ -540,7 +545,9 @@ class CityApp(ShowBase):
             )
             deck.setMaterial(road_mat, 1)
             deck.flattenStrong()
-            walk_segs = split_deck_segments_around_gaps(segs, walk_gaps)
+            walk_segs = split_deck_segments_around_gaps(
+                segs, walk_gaps, gap_index=walk_gap_index
+            )
             if walk_segs:
                 walks = tile.attachNewNode(
                     make_sidewalk_deck_batch(
@@ -568,7 +575,9 @@ class CityApp(ShowBase):
                 )
             )
             deck.setMaterial(road_mat, 1)
-            walk_segs = split_deck_segments_around_gaps(collector_segs, walk_gaps)
+            walk_segs = split_deck_segments_around_gaps(
+                collector_segs, walk_gaps, gap_index=walk_gap_index
+            )
             if walk_segs:
                 walks = self.collectors_node.attachNewNode(
                     make_sidewalk_deck_batch(
@@ -639,7 +648,9 @@ class CityApp(ShowBase):
                 deck.setPos(0.0, 0.0, surface - road_thickness * 0.5)
                 deck.setMaterial(road_mat, 1)
                 if layer != "expressway":
-                    for walk_pts in split_polyline_for_sidewalks(pts, walk_gaps):
+                    for walk_pts in split_polyline_for_sidewalks(
+                        pts, walk_gaps, gap_index=walk_gap_index
+                    ):
                         if len(walk_pts) < 2:
                             continue
                         walks = parent.attachNewNode(
@@ -707,7 +718,9 @@ class CityApp(ShowBase):
                 )
             )
             deck.setMaterial(road_mat, 1)
-            walk_segs = split_deck_segments_around_gaps(arterial_segs, walk_gaps)
+            walk_segs = split_deck_segments_around_gaps(
+                arterial_segs, walk_gaps, gap_index=walk_gap_index
+            )
             if walk_segs:
                 walks = self.arterials_node.attachNewNode(
                     make_sidewalk_deck_batch(
@@ -893,7 +906,13 @@ class CityApp(ShowBase):
 
     def _build_repair_stations(self) -> None:
         """Need for Speed-style drive-through repair & gas stations."""
-        built = build_repair_stations(self.city)
+        hwy = self._hwy
+        built = build_repair_stations(
+            self.city,
+            road_z=float(hwy.get("road_z", 0.0)),
+            road_thickness=float(hwy.get("road_thickness", 0.1)),
+            z_offset=0.02,  # arterial hierarchy — matches calibrate ARTERIAL_Z
+        )
         self._repair_stations_root = built["root"]
         self._repair_night_glow = built["night_glow"]
         self._repair_stations_built = built
@@ -1016,14 +1035,12 @@ class CityApp(ShowBase):
                 unit_count=8,
                 collision_world=world,
             )
-            # Pooled civilian traffic (rolling camera bubble).
-            self._civilian_traffic = CivilianTrafficManager(
-                self,
-                arterials,
-                surface_z,
-                collision_world=world,
-                graph=getattr(self, "_traffic_lanes_graph", None),
-            )
+            # Spline IDM traffic (lane graph + Bezier connectors + signal wave).
+            self._traffic = TrafficManager(self.city, plan, lighting_preset="day")
+            self._traffic.attach_app(self, collision_world=world)
+            self._traffic.spawn_initial_traffic(count=220)
+            self.taskMgr.add(self._traffic.update, "traffic-update", sort=-5)
+            self._civilian_traffic = self._traffic
             # Sidewalk pedestrians (pooled slots, same bubble discipline).
             self._pedestrians = PedestrianManager(
                 self,
@@ -1199,6 +1216,12 @@ class CityApp(ShowBase):
         self._layout_clock_hud()
         self._update_camera()
 
+    def _setup_weather(self) -> None:
+        """Weighted weather cycle + camera-local rain/snow shells."""
+        self._weather = WeatherCycleManager(self)
+        self._weather.setup_vehicle_fx()
+        self.taskMgr.add(self._weather.update, "weather-cycle")
+
     def _bind_controls(self) -> None:
         self.accept("escape", sys.exit)
         self.accept("enter", self._toggle_car_mode)
@@ -1207,7 +1230,10 @@ class CityApp(ShowBase):
         self.accept("c", self._select_chicago)
         self.accept("l", self._select_the_loop)
         self.accept("n", self._select_river_north)
-        self.accept("w", self._select_west_town)
+        # W: weather debug (map) / throttle (car). Shift-W: West Town (map) /
+        # weather debug while driving (avoids cycling on every gas tap).
+        self.accept("w", self._on_w_key)
+        self.accept("shift-w", self._on_shift_w_key)
         self.accept("h", self._select_hyde_park)
         self.accept("wheel_up", self._zoom, [0.94])
         self.accept("wheel_down", self._zoom, [1.0 / 0.94])
@@ -1265,6 +1291,25 @@ class CityApp(ShowBase):
             self._day_slot = slot
             self._apply_day_cycle(self._day_cycle.sample())
         return task.cont
+
+    def _weather_debug_cycle(self) -> None:
+        """Step Clear → Overcast → Rain → Light Snow → Blizzard → …"""
+        weather = getattr(self, "_weather", None)
+        if weather is not None:
+            weather.debug_cycle()
+
+    def _on_w_key(self) -> None:
+        """Map: weather debug. Car: ignore (W is polled as throttle)."""
+        if self._car_mode:
+            return
+        self._weather_debug_cycle()
+
+    def _on_shift_w_key(self) -> None:
+        """Map: West Town. Car: weather debug while driving."""
+        if self._car_mode:
+            self._weather_debug_cycle()
+            return
+        self._select_west_town()
 
     def _set_street_lights(self, on: bool, *, warm_up: bool = False) -> None:
         """Show/hide bulbs + pools + skyline / park glow; night via day cycle."""
@@ -1339,8 +1384,12 @@ class CityApp(ShowBase):
     def _apply_day_cycle(self, sample, *, force_sky: bool = False) -> None:
         """Push cycle sample into lights, clear colour, sky dome, and clock."""
         prev_vehicle = getattr(self, "_vehicle_lights_on", False)
-        self._vehicle_lights_on = sample.vehicle_lights_on
-        # Street lights follow dusk/dawn with the day cycle.
+        weather = getattr(self, "_weather", None)
+        snow_lights = bool(
+            weather is not None and getattr(weather.sample, "lights_forced", False)
+        )
+        self._vehicle_lights_on = sample.vehicle_lights_on or snow_lights
+        # Street lights follow dusk/dawn with the day cycle (snow forces daytime on).
         if hasattr(self, "_lights_bulbs_root"):
             if prev_vehicle != self._vehicle_lights_on:
                 self._set_street_lights(
@@ -1405,6 +1454,11 @@ class CityApp(ShowBase):
             for cruiser in police.cruisers:
                 cruiser._lamp_key = None
                 cruiser._refresh_lamps()
+
+        # Weather overrides sky / fog / forced snow lighting after the base cycle.
+        weather = getattr(self, "_weather", None)
+        if weather is not None:
+            weather.compose_day_sample(sample)
 
     def _fleet_task(self, task):
         # One spatial/corridor index for the whole fleet, then each car updates.
@@ -1788,6 +1842,12 @@ class CityApp(ShowBase):
             self._player_car._place()
             return task.cont
         mw = self.mouseWatcherNode
+        weather = getattr(self, "_weather", None)
+        grip = 1.0
+        brake_factor = 1.0
+        if weather is not None:
+            grip = weather.lateral_grip
+            brake_factor = weather.brake_factor
         self._player_car.update(
             self.clock.getDt(),
             gas=mw.is_button_down(KeyboardButton.ascii_key("w")),
@@ -1796,6 +1856,9 @@ class CityApp(ShowBase):
             steer_right=mw.is_button_down(KeyboardButton.ascii_key("d")),
             nudge_left=mw.is_button_down(KeyboardButton.left()),
             nudge_right=mw.is_button_down(KeyboardButton.right()),
+            handbrake=mw.is_button_down(KeyboardButton.space()),
+            lateral_grip=grip,
+            brake_factor=brake_factor,
         )
         return task.cont
 

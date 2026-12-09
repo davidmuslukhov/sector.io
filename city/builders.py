@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 from panda3d.core import (
     AmbientLight,
+    AntialiasAttrib,
     DirectionalLight,
+    Fog,
     Material,
     NodePath,
+    loadPrcFileData,
 )
 
 from city.materials import (
     BLOCK_SHADES,
     block_material,
-    brown_material,
+    car_material,
     centerline_material,
     curb_material,
     lawn_material,
@@ -25,23 +29,114 @@ from city.materials import (
     sidewalk_material,
     signal_lens_material,
     signal_material,
-    square_lightness,
-    square_material,
     stack_material,
 )
 from city.mesh import (
+    _point_in_gaps,
+    arterial_crossing_gaps,
     box_instance,
+    car_template,
     chamfer_box_instance,
+    contact_shadow_instance,
     factory_template,
+    house_template,
     make_annulus_sector,
-    make_gable_roof,
     make_pyramid,
+    make_stripes_batch,
+    sky_horizon_fog_color,
+    streetlight_template,
     tree_template,
     tri_prism_instance,
     tri_pyramid_instance,
     z_cylinder_instance,
 )
 from city.plan import CityPlan
+
+
+# Lighting + fog horizon palettes for ``SceneBuilders._add_lights``.
+_LIGHT_PRESETS: dict[str, dict] = {
+    "day": {
+        "ambient": (0.34, 0.37, 0.42),
+        "sun": (1.15, 1.05, 0.9),
+        "sun_hpr": (38.0, -48.0, 0.0),
+        "fill": (0.18, 0.22, 0.3),
+        "fill_hpr": (220.0, -25.0, 0.0),
+        "horizon_cool": (0.62, 0.72, 0.86),
+        "horizon_warm": (0.92, 0.82, 0.68),
+        "glow_strength": 0.18,
+    },
+    "golden_hour": {
+        "ambient": (0.28, 0.26, 0.32),
+        "sun": (1.3, 0.86, 0.56),
+        "sun_hpr": (38.0, -16.0, 0.0),
+        "fill": (0.16, 0.24, 0.44),
+        "fill_hpr": (218.0, -28.0, 0.0),
+        "horizon_cool": (0.45, 0.40, 0.52),
+        "horizon_warm": (1.0, 0.48, 0.22),
+        "glow_strength": 0.35,
+    },
+    "dusk": {
+        "ambient": (0.14, 0.16, 0.24),
+        "sun": (0.65, 0.42, 0.38),
+        "sun_hpr": (38.0, -8.0, 0.0),
+        "fill": (0.12, 0.18, 0.36),
+        "fill_hpr": (218.0, -35.0, 0.0),
+        "horizon_cool": (0.38, 0.28, 0.42),
+        "horizon_warm": (1.0, 0.40, 0.18),
+        "glow_strength": 0.28,
+    },
+}
+
+
+def configure_render_quality(base, *, bloom: bool = False):
+    """MSAA + antialias, optionally bloom for emissive lamps / windows.
+
+    Call once before ``ShowBase`` so the PRC multisample flags take effect::
+
+        from city.builders import configure_render_quality
+        configure_render_quality(None)  # PRC only — see below
+
+    Or after constructing the app (AA / bloom always apply; MSAA needs the
+    PRC lines to have run first)::
+
+        filters = configure_render_quality(base, bloom=True)
+
+    When ``base`` is ``None``, only the framebuffer PRC is applied and the
+    function returns ``None``.
+    """
+    loadPrcFileData("", "framebuffer-multisample 1\nmultisamples 4")
+    if base is None:
+        return None
+
+    base.render.setAntialias(AntialiasAttrib.MAuto)
+    if not bloom:
+        return None
+
+    from direct.filter.CommonFilters import CommonFilters
+
+    filters = CommonFilters(base.win, base.cam)
+    filters.setBloom(
+        blend=(0.2, 0.2, 0.2, 0.0),
+        mintrigger=0.78,
+        maxtrigger=1.0,
+        desat=0.2,
+        intensity=0.8,
+        size="medium",
+    )
+    return filters
+
+
+def _spatial_hash(x: float, y: float, seed: int = 0) -> int:
+    """Deterministic 32-bit mix of quantized world coordinates."""
+    ix = int(round(x * 10.0))
+    iy = int(round(y * 10.0))
+    h = seed & 0xFFFFFFFF
+    for value in (ix, iy):
+        h = (h + value * 374761393) & 0xFFFFFFFF
+        h = (h ^ (h >> 13)) & 0xFFFFFFFF
+        h = (h * 1274126177) & 0xFFFFFFFF
+        h = (h ^ (h >> 16)) & 0xFFFFFFFF
+    return int(h)
 
 
 class SceneBuilders:
@@ -89,20 +184,13 @@ class SceneBuilders:
         # Front (-Y) meets the south road. The two end stacks also meet a side road.
         for tower, count in enumerate(south_floors):
             tower_x = west_face + block_size[0] / 2 + tower * (block_size[0] + tower_gap)
-            doors = ("-y",)
-            if tower == 0:
-                doors = ("-y", "-x")
-            elif tower == len(south_floors) - 1:
-                doors = ("-y", "+x")
-            self._add_stack(tower_x, tower_y, count, block_size, block_material(next(shades)), doors=doors)
+            self._add_stack(tower_x, tower_y, count, block_size, block_material(next(shades)))
 
         # North of the leftmost tower. Positive heading turns the front (+X);
         # -90 degrees sends the front face from -Y to -X, 90 degrees clockwise.
-        # The northern end also meets the north road on its local -X face.
         leftmost_x = west_face + block_size[0] / 2
         for index, count in enumerate(west_floors):
             north_y = tower_y + (index + 1) * (block_size[1] + tower_gap)
-            doors = ("-y", "-x") if index == len(west_floors) - 1 else ("-y",)
             self._add_stack(
                 leftmost_x,
                 north_y,
@@ -110,15 +198,13 @@ class SceneBuilders:
                 block_size,
                 block_material(next(shades)),
                 heading=-90,
-                doors=doors,
             )
 
         # North of the rightmost tower. +90 degrees sends the front from -Y to +X,
-        # 90 degrees counterclockwise. The northern end meets the north road on +X.
+        # 90 degrees counterclockwise.
         rightmost_x = west_face + block_size[0] / 2 + (tower_count - 1) * (block_size[0] + tower_gap)
         for index, count in enumerate(east_floors):
             north_y = tower_y + (index + 1) * (block_size[1] + tower_gap)
-            doors = ("-y", "+x") if index == len(east_floors) - 1 else ("-y",)
             self._add_stack(
                 rightmost_x,
                 north_y,
@@ -126,7 +212,6 @@ class SceneBuilders:
                 block_size,
                 block_material(next(shades)),
                 heading=90,
-                doors=doors,
             )
 
         # North row. Side columns put the corners; an empty west/east column
@@ -148,14 +233,6 @@ class SceneBuilders:
         else:
             north_items = enumerate(north_floors)
         for index, count in north_items:
-            doors = ("-y",)
-            if not (west_floors or east_floors):
-                if index == 0:
-                    # Heading 180: local +X faces west.
-                    doors = ("-y", "+x")
-                elif index == len(north_floors) - 1:
-                    # Heading 180: local -X faces east.
-                    doors = ("-y", "-x")
             self._add_stack(
                 leftmost_x + index * stride,
                 top_y,
@@ -163,7 +240,6 @@ class SceneBuilders:
                 block_size,
                 block_material(next(shades)),
                 heading=180,
-                doors=doors,
             )
 
         # One road in front of each side. The near edge meets that side's outer face.
@@ -258,7 +334,6 @@ class SceneBuilders:
         size: tuple[float, float, float],
         material: Material,
         heading: float = 0.0,
-        doors: tuple[str, ...] = ("-y",),
         footprint: str | None = None,
     ) -> None:
         """Tower as a few shaped masses (not a stack of cubes).
@@ -266,6 +341,17 @@ class SceneBuilders:
         ``footprint`` is ``\"rect\"``, ``\"round\"``, or ``\"tri\"``. When omitted,
         style is hashed from position (chamfer rect / round / deep chamfer).
         """
+        # Style / setback hashes must use world coords before the local-frame reset.
+        hash_x, hash_y = x, y
+        if footprint == "rect":
+            style = 0
+        elif footprint == "round":
+            style = 1
+        elif footprint == "tri":
+            style = 3
+        else:
+            # 0=chamfer rect, 1=round, 2=deep chamfer (almost octagon).
+            style = _spatial_hash(hash_x, hash_y) % 3
         parent = None
         if heading:
             parent = self.city.attachNewNode("tower")
@@ -276,15 +362,6 @@ class SceneBuilders:
         sx, sy, sz = size
         total_h = floors * sz
         bottom = -sz / 2
-        if footprint == "rect":
-            style = 0
-        elif footprint == "round":
-            style = 1
-        elif footprint == "tri":
-            style = 3
-        else:
-            # 0=chamfer rect, 1=round, 2=deep chamfer (almost octagon).
-            style = int(abs(x * 3.1 + y * 7.3) * 10) % 3
 
         plinth_h = 0.35
         tri_side = min(sx, sy) * 1.2
@@ -298,6 +375,9 @@ class SceneBuilders:
         plinth.setPos(x, y, bottom + plinth_h / 2)
         plinth.setMaterial(plinth_material(), 1)
 
+        shadow = contact_shadow_instance(root, sx + 1.4, sy + 1.4)
+        shadow.setPos(x, y, bottom + 0.015)
+
         # Two massing steps: podium + shaft (and a slim top for tall towers).
         podium_h = min(total_h * 0.28, sz * 4)
         shaft_h = total_h - podium_h
@@ -306,6 +386,23 @@ class SceneBuilders:
             top_h = min(shaft_h * 0.22, sz * 5)
             shaft_h -= top_h
 
+        # ~40% of mid/tall towers offset the shaft for an asymmetric terrace ledge.
+        shaft_x, shaft_y = x, y
+        if floors >= 10 and _spatial_hash(hash_x, hash_y, seed=41) % 100 < 40:
+            axis_bits = _spatial_hash(hash_x, hash_y, seed=42)
+            sign = 1.0 if (axis_bits & 1) == 0 else -1.0
+            offset = sign * sx * 0.08
+            if (axis_bits >> 1) & 1:
+                shaft_x = x + offset
+            else:
+                shaft_y = y + offset
+
+        # Baked vertical vertex tints: canyon shade at street level, sky bounce up high.
+        podium_bot = (0.68, 0.70, 0.76)
+        podium_top = (0.92, 0.94, 0.98)
+        shaft_bot = (0.86, 0.88, 0.93)
+        shaft_top = (1.08, 1.08, 1.10)
+
         def add_mass(
             wx: float,
             wy: float,
@@ -313,101 +410,257 @@ class SceneBuilders:
             z_center: float,
             *,
             chamfer: float,
+            cx: float | None = None,
+            cy: float | None = None,
             round_r: float | None = None,
             tri_s: float | None = None,
+            bottom_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+            top_tint: tuple[float, float, float] = (1.0, 1.0, 1.0),
+            mat: Material | None = None,
         ) -> None:
             if round_r is not None:
-                mass = z_cylinder_instance(root, round_r, hz, segments=16)
+                mass = z_cylinder_instance(
+                    root, round_r, hz, segments=16,
+                    bottom_tint=bottom_tint, top_tint=top_tint,
+                )
             elif tri_s is not None:
-                mass = tri_prism_instance(root, tri_s, hz)
+                mass = tri_prism_instance(
+                    root, tri_s, hz,
+                    bottom_tint=bottom_tint, top_tint=top_tint,
+                )
             else:
-                mass = chamfer_box_instance(root, wx, wy, hz, chamfer=chamfer)
-            mass.setPos(x, y, z_center)
-            mass.setMaterial(material, 1)
+                mass = chamfer_box_instance(
+                    root, wx, wy, hz, chamfer=chamfer,
+                    bottom_tint=bottom_tint, top_tint=top_tint,
+                )
+            mass.setPos(x if cx is None else cx, y if cy is None else cy, z_center)
+            mass.setMaterial(material if mat is None else mat, 1)
 
         podium_z = bottom + plinth_h + podium_h / 2
         if style == 3:
-            add_mass(sx, sy, podium_h, podium_z, chamfer=0.2, tri_s=tri_side)
+            add_mass(
+                sx, sy, podium_h, podium_z, chamfer=0.2, tri_s=tri_side,
+                bottom_tint=podium_bot, top_tint=podium_top,
+            )
         else:
             # Round towers keep a flat rectangular podium; shaft above is circular.
             add_mass(
                 sx, sy, podium_h, podium_z,
                 chamfer=0.35 if style == 2 else 0.22,
+                bottom_tint=podium_bot, top_tint=podium_top,
             )
 
-        shaft_z = bottom + plinth_h + podium_h + shaft_h / 2
         inset = 0.28 if floors >= 8 else 0.12
         if style == 1:
-            add_mass(
-                sx - inset, sy - inset, shaft_h, shaft_z,
-                chamfer=0.2, round_r=min(sx, sy) * 0.42,
-            )
+            shaft_wx = sx - inset
+            shaft_wy = sy - inset
+            shaft_r = min(sx, sy) * 0.42
+            shaft_tri = None
+            shaft_chamfer = 0.2
         elif style == 3:
-            add_mass(
-                sx, sy, shaft_h, shaft_z,
-                chamfer=0.2, tri_s=tri_side * (0.88 if floors >= 8 else 0.94),
-            )
+            shaft_wx = sx
+            shaft_wy = sy
+            shaft_r = None
+            shaft_tri = tri_side * (0.88 if floors >= 8 else 0.94)
+            shaft_chamfer = 0.2
         else:
-            add_mass(
-                sx - inset * 2, sy - inset * 2, shaft_h, shaft_z,
-                chamfer=0.4 if style == 2 else 0.25,
-            )
+            shaft_wx = sx - inset * 2
+            shaft_wy = sy - inset * 2
+            shaft_r = None
+            shaft_tri = None
+            shaft_chamfer = 0.4 if style == 2 else 0.25
 
-        crown_z = bottom + plinth_h + podium_h + shaft_h
-        if top_h > 0.5:
-            top_z = crown_z + top_h / 2
-            if style == 1:
+        shaft_base_z = bottom + plinth_h + podium_h
+        mech_h = 0.0
+        if floors >= 14 and shaft_h > sz * 1.2:
+            # Recessed mechanical / louver band splits the shaft (~72% mark).
+            mech_h = sz * 0.55
+            available = max(0.4, shaft_h - mech_h)
+            lower_h = available * 0.72
+            upper_h = available - lower_h
+            lower_z = shaft_base_z + lower_h / 2
+            add_mass(
+                shaft_wx, shaft_wy, lower_h, lower_z,
+                chamfer=shaft_chamfer, cx=shaft_x, cy=shaft_y,
+                round_r=shaft_r, tri_s=shaft_tri,
+                bottom_tint=shaft_bot, top_tint=shaft_top,
+            )
+            mech_z = shaft_base_z + lower_h + mech_h / 2
+            mech_inset = 0.12
+            if shaft_r is not None:
                 add_mass(
-                    sx * 0.55, sy * 0.55, top_h, top_z,
-                    chamfer=0.15, round_r=min(sx, sy) * 0.28,
+                    shaft_wx, shaft_wy, mech_h, mech_z,
+                    chamfer=0.1, cx=shaft_x, cy=shaft_y,
+                    round_r=max(0.2, shaft_r - mech_inset),
+                    mat=plinth_material(),
                 )
-            elif style == 3:
+            elif shaft_tri is not None:
                 add_mass(
-                    sx * 0.55, sy * 0.55, top_h, top_z,
-                    chamfer=0.15, tri_s=tri_side * 0.55,
+                    shaft_wx, shaft_wy, mech_h, mech_z,
+                    chamfer=0.1, cx=shaft_x, cy=shaft_y,
+                    tri_s=max(0.4, shaft_tri - mech_inset * 2),
+                    mat=plinth_material(),
                 )
             else:
                 add_mass(
-                    sx * 0.55, sy * 0.55, top_h, top_z,
+                    max(0.4, shaft_wx - mech_inset * 2),
+                    max(0.4, shaft_wy - mech_inset * 2),
+                    mech_h, mech_z,
+                    chamfer=0.12, cx=shaft_x, cy=shaft_y,
+                    mat=plinth_material(),
+                )
+            if upper_h > 0.25:
+                upper_z = shaft_base_z + lower_h + mech_h + upper_h / 2
+                add_mass(
+                    shaft_wx, shaft_wy, upper_h, upper_z,
+                    chamfer=shaft_chamfer, cx=shaft_x, cy=shaft_y,
+                    round_r=shaft_r, tri_s=shaft_tri,
+                    bottom_tint=shaft_bot, top_tint=shaft_top,
+                )
+            crown_z = shaft_base_z + lower_h + mech_h + max(upper_h, 0.0)
+        else:
+            shaft_z = shaft_base_z + shaft_h / 2
+            add_mass(
+                shaft_wx, shaft_wy, shaft_h, shaft_z,
+                chamfer=shaft_chamfer, cx=shaft_x, cy=shaft_y,
+                round_r=shaft_r, tri_s=shaft_tri,
+                bottom_tint=shaft_bot, top_tint=shaft_top,
+            )
+            crown_z = shaft_base_z + shaft_h
+
+        # Uppermost mass footprint drives parapet / roof clutter sizing.
+        roof_sx, roof_sy = shaft_wx * 0.92, shaft_wy * 0.92
+        roof_r = shaft_r
+        roof_tri = shaft_tri
+        if top_h > 0.5:
+            top_z = crown_z + top_h / 2
+            if style == 1:
+                roof_r = min(sx, sy) * 0.28
+                roof_sx = roof_sy = roof_r * 2.0
+                add_mass(
+                    roof_sx, roof_sy, top_h, top_z,
+                    chamfer=0.15, cx=shaft_x, cy=shaft_y,
+                    round_r=roof_r,
+                    bottom_tint=shaft_bot, top_tint=shaft_top,
+                )
+            elif style == 3:
+                roof_tri = tri_side * 0.55
+                roof_sx = roof_sy = roof_tri
+                add_mass(
+                    roof_sx, roof_sy, top_h, top_z,
+                    chamfer=0.15, cx=shaft_x, cy=shaft_y,
+                    tri_s=roof_tri,
+                    bottom_tint=shaft_bot, top_tint=shaft_top,
+                )
+            else:
+                roof_sx, roof_sy = sx * 0.55, sy * 0.55
+                add_mass(
+                    roof_sx, roof_sy, top_h, top_z,
                     chamfer=0.3 if style == 2 else 0.18,
+                    cx=shaft_x, cy=shaft_y,
+                    bottom_tint=shaft_bot, top_tint=shaft_top,
                 )
             crown_z += top_h
 
-        # Roof: flat disc, pyramid, tri pyramid, or flat box + mast — by style.
+        # Roof: disc / tri pyramid keep silhouettes; rect/chamfer get parapets + clutter.
         if style == 1:
-            cap_r = min(sx, sy) * 0.42
+            cap_r = (roof_r if roof_r is not None else min(sx, sy) * 0.42)
             cap = z_cylinder_instance(root, cap_r, 0.22, segments=16)
-            cap.setPos(x, y, crown_z + 0.11)
+            cap.setPos(shaft_x, shaft_y, crown_z + 0.11)
             cap.setMaterial(roof_material(), 1)
             if floors >= 10:
                 mast = z_cylinder_instance(root, 0.06, 1.4, segments=6)
-                mast.setPos(x, y, crown_z + 0.9)
+                mast.setPos(shaft_x, shaft_y, crown_z + 0.9)
                 mast.setMaterial(stack_material(), 1)
+            if floors >= 14:
+                hut = chamfer_box_instance(root, 0.55, 0.45, 0.7, chamfer=0.08)
+                hut.setPos(shaft_x - sx * 0.12, shaft_y + sy * 0.1, crown_z + 0.4)
+                hut.setMaterial(stack_material(), 1)
         elif style == 3:
             roof = tri_pyramid_instance(
-                root, tri_side * 0.55, 1.1 if floors >= 10 else 0.7,
+                root,
+                roof_tri if roof_tri is not None else tri_side * 0.55,
+                1.1 if floors >= 10 else 0.7,
             )
-            roof.setPos(x, y, crown_z)
+            roof.setPos(shaft_x, shaft_y, crown_z)
             roof.setMaterial(roof_material(), 1)
-        elif style == 2:
-            roof = root.attachNewNode(
-                make_pyramid(sx * 0.5, sy * 0.5, 0.9 if floors >= 10 else 0.5)
+        elif style in (0, 2):
+            # Dark recessed membrane inside a raised perimeter parapet.
+            deck_h = 0.1
+            deck = chamfer_box_instance(
+                root, roof_sx * 0.9, roof_sy * 0.9, deck_h, chamfer=0.08,
             )
-            roof.setPos(x, y, crown_z)
-            roof.setMaterial(roof_material(), 1)
-        else:
-            cap = chamfer_box_instance(root, sx * 0.5, sy * 0.5, 0.2, chamfer=0.15)
-            cap.setPos(x, y, crown_z + 0.1)
-            cap.setMaterial(roof_material(), 1)
-            if floors >= 10:
+            deck.setPos(shaft_x, shaft_y, crown_z + deck_h / 2)
+            deck.setMaterial(plinth_material(), 1)
+
+            parapet_h = 0.32
+            wall_t = 0.07
+            parapet_mat = roof_material()
+            parapet_z = crown_z + parapet_h / 2
+            for wall_sx, wall_sy, ox, oy in (
+                (roof_sx, wall_t, 0.0, (roof_sy - wall_t) * 0.5),
+                (roof_sx, wall_t, 0.0, -(roof_sy - wall_t) * 0.5),
+                (wall_t, roof_sy, (roof_sx - wall_t) * 0.5, 0.0),
+                (wall_t, roof_sy, -(roof_sx - wall_t) * 0.5, 0.0),
+            ):
+                wall = box_instance(root, wall_sx, wall_sy, parapet_h)
+                wall.setPos(shaft_x + ox, shaft_y + oy, parapet_z)
+                wall.setMaterial(parapet_mat, 1)
+
+            roof_deck_z = crown_z + deck_h
+            hvac_hash = _spatial_hash(hash_x, hash_y, seed=77)
+            hvac_count = 2 + (hvac_hash % 2)  # 2 or 3
+            unit_mat = stack_material()
+            for i in range(hvac_count):
+                slot = _spatial_hash(hash_x, hash_y, seed=80 + i)
+                # Scatter across the deck quadrants so neighbours differ.
+                qx = -0.28 if (slot & 1) == 0 else 0.28
+                qy = -0.26 if (slot & 2) == 0 else 0.24
+                if hvac_count == 3 and i == 2:
+                    qx, qy = 0.0, -0.05 + ((slot >> 2) & 1) * 0.12
+                bx = 0.42 + 0.08 * ((slot >> 3) % 3)
+                by = 0.32 + 0.06 * ((slot >> 5) % 3)
+                bz = 0.38 + 0.1 * ((slot >> 7) % 3)
+                hut = chamfer_box_instance(root, bx, by, bz, chamfer=0.06)
+                hut.setPos(
+                    shaft_x + qx * roof_sx,
+                    shaft_y + qy * roof_sy,
+                    roof_deck_z + bz / 2,
+                )
+                hut.setMaterial(unit_mat, 1)
+
+            if floors >= 16 and style == 0:
+                pad_r = min(sx, sy)
+                self._add_annulus_sector(
+                    shaft_x,
+                    shaft_y,
+                    roof_deck_z + 0.03,
+                    pad_r * 0.19,
+                    pad_r * 0.24,
+                    0.0,
+                    2.0 * math.pi,
+                    0.04,
+                    mark_material(),
+                    parent=root,
+                    segments=20,
+                )
+                # Crossed bars form a centre "H".
+                bar_mat = mark_material()
+                bar_z = roof_deck_z + 0.05
+                bar_len = pad_r * 0.22
+                bar_w = pad_r * 0.035
+                bar_h = 0.03
+                for bx, by, sx_b, sy_b in (
+                    (0.0, 0.0, bar_w, bar_len),
+                    (0.0, 0.0, bar_len * 0.55, bar_w),
+                ):
+                    bar = box_instance(root, sx_b, sy_b, bar_h)
+                    bar.setPos(shaft_x + bx, shaft_y + by, bar_z)
+                    bar.setMaterial(bar_mat, 1)
+            elif floors >= 10 and style == 0:
                 mast = z_cylinder_instance(root, 0.06, 1.6, segments=6)
-                mast.setPos(x, y, crown_z + 0.95)
+                mast.setPos(shaft_x, shaft_y, crown_z + 0.95)
                 mast.setMaterial(stack_material(), 1)
-        if floors >= 14 and style not in (0, 3):
-            unit = stack_material()
-            hut = chamfer_box_instance(root, 0.55, 0.45, 0.7, chamfer=0.08)
-            hut.setPos(x - sx * 0.12, y + sy * 0.1, crown_z + 0.4)
-            hut.setMaterial(unit, 1)
 
     def _add_block(
         self,
@@ -453,74 +706,6 @@ class SceneBuilders:
         )
         pad.setPos(x, y, z)
         pad.setMaterial(material, 1)
-
-    def _add_face_squares(
-        self,
-        x: float,
-        y: float,
-        z: float,
-        size: tuple[float, float, float],
-        level_start: int = 0,
-        parent=None,
-        doors: tuple[str, ...] = ("-y",),
-    ) -> None:
-        """Three portrait windows on every vertical face, inset from the edges.
-
-        ``doors`` names ground-floor faces that meet a road ("-y", "+y", "-x", "+x").
-        The centre window on each of those faces is a door instead.
-        """
-        root = self.city if parent is None else parent
-        sx, sy, sz = size
-        # Two panes per face — enough to read as offices, far fewer verts.
-        win_w = 0.9
-        win_h = 1.15
-        margin_x = 0.7
-        depth = 0.05
-        row_z = z - sz / 2 + (sz - win_h) / 2 + win_h / 2
-        level = level_start
-        door_faces = set(doors)
-
-        def centers(span: float) -> tuple[float, float]:
-            left = -span / 2 + margin_x + win_w / 2
-            right = span / 2 - margin_x - win_w / 2
-            return (left, right)
-
-        def add_door(px: float, py: float, width_along_x: bool) -> None:
-            door_width = 0.9
-            door_height = 1.35
-            door_bottom = z - sz / 2
-            if width_along_x:
-                panel = box_instance(root, door_width, depth, door_height)
-            else:
-                panel = box_instance(root, depth, door_width, door_height)
-            panel.setPos(px, py, door_bottom + door_height / 2)
-            panel.setMaterial(brown_material(), 1)
-
-        along_x = centers(sx)
-        along_y = centers(sy)
-        for sign in (1.0, -1.0):
-            face = "+y" if sign > 0 else "-y"
-            face_y = y + sign * (sy / 2 + depth / 2)
-            for index, offset in enumerate(along_x):
-                tone = square_lightness(level)
-                level += 1
-                if z == 0 and index == 0 and face in door_faces:
-                    add_door(x + offset, face_y, width_along_x=True)
-                    continue
-                panel = box_instance(root, win_w, depth, win_h)
-                panel.setPos(x + offset, face_y, row_z)
-                panel.setMaterial(square_material(tone), 1)
-            face = "+x" if sign > 0 else "-x"
-            face_x = x + sign * (sx / 2 + depth / 2)
-            for index, offset in enumerate(along_y):
-                tone = square_lightness(level)
-                level += 1
-                if z == 0 and index == 0 and face in door_faces:
-                    add_door(face_x, y + offset, width_along_x=False)
-                    continue
-                panel = box_instance(root, depth, win_w, win_h)
-                panel.setPos(face_x, y + offset, row_z)
-                panel.setMaterial(square_material(tone), 1)
 
     def _add_signal_post(
         self,
@@ -709,19 +894,21 @@ class SceneBuilders:
         thickness = 0.04
         # Sparser dashes — same read from overview, fewer boxes to flatten.
         count = int((road_length + gap) / (length + gap))
+        if count <= 0:
+            return
         span = count * length + (count - 1) * gap
-        z = road_top + thickness / 2
+        z_top = road_top + thickness
         paint = paint if paint is not None else centerline_material()
         root = self.city if parent is None else parent
+        quads: list[tuple[float, float, float, float]] = []
         for index in range(count):
             offset = -span / 2 + length / 2 + index * (length + gap)
             if along_x:
-                mark = box_instance(root, length, width, thickness)
-                mark.setPos(x + offset, y, z)
+                quads.append((x + offset, y, length, width))
             else:
-                mark = box_instance(root, width, length, thickness)
-                mark.setPos(x, y + offset, z)
-            mark.setMaterial(paint, 1)
+                quads.append((x, y + offset, width, length))
+        marks = root.attachNewNode(make_stripes_batch(quads, z_top, "centerline"))
+        marks.setMaterial(paint, 1)
 
     def _add_housing_lot(
         self,
@@ -815,10 +1002,61 @@ class SceneBuilders:
                 )
                 # Yard tree beside every other house — softens the grid.
                 if (crow + ccol) % 2 == 0:
-                    tree = tree_template((crow * 2 + ccol) % 3).copyTo(self.city)
+                    tree = tree_template((crow * 2 + ccol) % 5).copyTo(self.city)
                     tree.setPos(hx + 1.6, hy + 1.1, road_z + 0.05)
                     tree.setH((crow * 37 + ccol * 19) % 360)
                     tree.setScale(0.85 + 0.12 * ((crow + ccol) % 3))
+
+        # ~50% of residential blocks get 1–2 muted cars parked on the inner curb.
+        lot_hash = _spatial_hash(mid_x, mid_y, seed=91)
+        if lot_hash % 100 < 50:
+            muted = (
+                (0.55, 0.55, 0.58),
+                (0.42, 0.38, 0.35),
+                (0.35, 0.42, 0.48),
+                (0.5, 0.28, 0.25),
+                (0.28, 0.32, 0.28),
+                (0.62, 0.58, 0.45),
+            )
+            n_cars = 1 + (lot_hash % 2)
+            # Prefer the south inner curb; fall back to west when no south road.
+            park_along_x = southern_road or northern_road
+            if park_along_x:
+                curb_y = (
+                    south + 1.15 if southern_road else north - 1.15
+                )
+                heading = 90.0
+                for i in range(n_cars):
+                    colour = muted[(lot_hash >> (i * 3)) % len(muted)]
+                    px = mid_x + (i - 0.5 * (n_cars - 1)) * 3.4
+                    self._add_parked_car(px, curb_y, road_z, heading, colour)
+            else:
+                curb_x = west + 1.15
+                heading = 0.0
+                for i in range(n_cars):
+                    colour = muted[(lot_hash >> (i * 3)) % len(muted)]
+                    py = mid_y + (i - 0.5 * (n_cars - 1)) * 3.4
+                    self._add_parked_car(curb_x, py, road_z, heading, colour)
+
+    def _add_parked_car(
+        self,
+        x: float,
+        y: float,
+        road_z: float,
+        heading: float,
+        colour: tuple[float, float, float],
+    ) -> None:
+        """Place a static sedan with custom body paint on the curb."""
+        car = car_template().copyTo(self.city)
+        body = car.find("**/body")
+        if not body.isEmpty():
+            body.replaceMaterial(
+                car_material("body"),
+                car_material("body", colour),
+            )
+        # Tire bottoms sit near local z≈-0.50.
+        car.setPos(x, y, road_z + 0.55)
+        car.setH(heading)
 
     def _add_house(
         self,
@@ -828,78 +1066,13 @@ class SceneBuilders:
         brick: float = 0.7,
         chimney: bool = True,
     ) -> None:
-        """Shaped brick house — chamfered mass, porch columns, gable or hip roof."""
-        body = (2.4, 1.85, 1.85)
-        sx, sy, sz = body
-        brick_mat = brown_material(brick)
-        hip = int(abs(x * 11 + y * 3) * 10) % 2 == 0
-        self._add_block(
-            x, y, -sz / 2 + 0.08, (sx + 0.25, sy + 0.25, 0.18), sidewalk_material(),
-        )
-        mass = chamfer_box_instance(self.city, sx, sy, sz, chamfer=0.22)
-        mass.setPos(x, y, 0.0)
-        mass.setMaterial(brick_mat, 1)
-        self._add_house_openings(x, y, 0.0, body)
-        porch_y = y - sy / 2 - 0.35
-        self._add_block(
-            x, porch_y, -sz / 2 + 0.1, (1.5, 0.7, 0.16), sidewalk_material(),
-        )
-        for side in (-0.55, 0.55):
-            col = z_cylinder_instance(self.city, 0.07, 1.35, segments=6)
-            col.setPos(x + side, porch_y, -0.15)
-            col.setMaterial(brick_mat, 1)
-        porch_roof = self.city.attachNewNode(make_gable_roof(1.7, 0.85, 0.35))
-        porch_roof.setPos(x, porch_y, sz / 2 - 0.15)
-        porch_roof.setMaterial(roof_material(), 1)
-        if hip:
-            roof = self.city.attachNewNode(make_pyramid(sx + 0.4, sy + 0.5, 1.15))
-            roof.setPos(x, y, sz / 2)
-        else:
-            roof = self.city.attachNewNode(make_gable_roof(sx + 0.35, sy + 0.45, 1.05))
-            roof.setPos(x, y, sz / 2)
-        roof.setMaterial(roof_material(), 1)
-        if chimney:
-            pot = z_cylinder_instance(self.city, 0.16, 0.95, segments=6)
-            pot.setPos(x + sx * 0.28, y + sy * 0.05, sz / 2 + 0.85)
-            pot.setMaterial(brown_material(brick * 0.85), 1)
-        if int((x * 3 + y * 5) * 10) % 5 == 0:
-            gx = x + sx / 2 + 0.55
-            wing = chamfer_box_instance(self.city, 1.1, 1.5, 1.4, chamfer=0.12)
-            wing.setPos(gx, y, -0.15)
-            wing.setMaterial(brick_mat, 1)
-            door = box_instance(self.city, 0.06, 1.1, 1.05)
-            door.setPos(gx, y - 0.78, -0.25)
-            door.setMaterial(brown_material(0.45), 1)
-            garage_roof = self.city.attachNewNode(make_gable_roof(1.3, 1.7, 0.55))
-            garage_roof.setPos(gx, y, 0.55)
-            garage_roof.setH(90.0)
-            garage_roof.setMaterial(roof_material(), 1)
-
-    def _add_house_openings(
-        self,
-        x: float,
-        y: float,
-        z: float,
-        size: tuple[float, float, float],
-    ) -> None:
-        """Door on −Y plus a few unframed panes on the other faces."""
-        sx, sy, sz = size
-        depth = 0.05
-        door_h = 1.15
-        door = box_instance(self.city, 0.55, depth, door_h)
-        door.setPos(x, y - sy / 2 - depth / 2, z - sz / 2 + door_h / 2)
-        door.setMaterial(brown_material(), 1)
-
-        windows = (
-            (x + sx / 2 + depth / 2, y, depth, 0.7, 0),
-            (x - sx / 2 - depth / 2, y, depth, 0.7, 1),
-            (x, y + sy / 2 + depth / 2, 0.7, depth, 2),
-        )
-        win_h = 0.7
-        for px, py, panel_x, panel_y, level in windows:
-            pane = box_instance(self.city, panel_x, panel_y, win_h)
-            pane.setPos(px, py, z + 0.12)
-            pane.setMaterial(square_material(square_lightness(level)), 1)
+        """Shaped brick house — copy a cached flattened template."""
+        h = _spatial_hash(x, y)
+        hip = (h % 2) == 0
+        garage = ((h >> 3) % 5) == 0
+        variant = (1 if hip else 0) | ((1 if chimney else 0) << 1) | ((1 if garage else 0) << 2)
+        house = house_template(variant, brick).copyTo(self.city)
+        house.setPos(x, y, 0.0)
 
     def _add_crosswalk(
         self,
@@ -912,7 +1085,8 @@ class SceneBuilders:
     ) -> None:
         """Zebra stripes across one approach, just outside the intersection."""
         road_w = self.plan.road_width
-        span = road_w * 0.85 if span is None else span
+        if span is None:
+            span = road_w * 0.85
         stripe_w = 0.5
         stripe_len = 1.6
         gap = 0.45
@@ -920,35 +1094,184 @@ class SceneBuilders:
         # Four stripes reads as a crosswalk without packing the flatten budget.
         count = 4
         total = count * stripe_w + (count - 1) * gap
-        z = road_top + 0.03
+        z_top = road_top + 0.03
+        quads: list[tuple[float, float, float, float]] = []
         for index in range(count):
             offset = -total / 2 + stripe_w / 2 + index * (stripe_w + gap)
             if along_x:
                 # Stripes run along Y (across an EW road).
-                mark = box_instance(self.city, stripe_w, stripe_len, 0.04)
-                mark.setPos(x + offset, y, z)
+                quads.append((x + offset, y, stripe_w, stripe_len))
             else:
-                mark = box_instance(self.city, stripe_len, stripe_w, 0.04)
-                mark.setPos(x, y + offset, z)
-            mark.setMaterial(paint, 1)
+                quads.append((x, y + offset, stripe_len, stripe_w))
+        marks = self.city.attachNewNode(make_stripes_batch(quads, z_top, "crosswalk"))
+        marks.setMaterial(paint, 1)
 
-    def _add_lights(self) -> None:
+        # Thick white stop bar on the right-hand approach, behind the zebra.
+        bar_along = 0.45
+        bar_across = road_w * 0.45
+        bar_h = 0.04
+        behind = total / 2 + 1.4
+        bar_z = road_top + bar_h / 2
+        if along_x:
+            # EW road: approach from −X; right-hand lane is −Y.
+            self._add_block(
+                x - behind,
+                y - road_w * 0.25,
+                bar_z,
+                (bar_along, bar_across, bar_h),
+                paint,
+            )
+        else:
+            # NS road: approach from −Y; right-hand lane is −X.
+            self._add_block(
+                x - road_w * 0.25,
+                y - behind,
+                bar_z,
+                (bar_across, bar_along, bar_h),
+                paint,
+            )
+
+    def _add_streetlights_along_polyline(
+        self,
+        points: Sequence[tuple[float, float]],
+        road_width: float,
+        road_top: float,
+        spacing: float = 22.0,
+        *,
+        gaps: Sequence[tuple[float, float, float]] | None = None,
+    ) -> None:
+        """Place cobra streetlights on alternating curbs along a centreline.
+
+        Skips samples that fall inside ``gaps`` (or, when omitted, every disc
+        from ``arterial_crossing_gaps`` on the plan's highway arterials).
+        """
+        pts = [(float(p[0]), float(p[1])) for p in points]
+        if len(pts) < 2 or spacing <= 1e-6:
+            return
+
+        gap_discs: list[tuple[float, float, float]]
+        if gaps is not None:
+            gap_discs = list(gaps)
+        else:
+            gap_discs = []
+            try:
+                arterials = list(self.plan.highway_geometry().get("arterials") or ())
+                for discs in arterial_crossing_gaps(arterials).values():
+                    gap_discs.extend(discs)
+            except Exception:
+                gap_discs = []
+
+        template = streetlight_template()
+        # Sit just outside the asphalt on the sidewalk strip.
+        curb_offset = road_width * 0.5 + 0.4
+        dist_to_next = spacing * 0.5
+        index = 0
+        for i in range(len(pts) - 1):
+            x0, y0 = pts[i]
+            x1, y1 = pts[i + 1]
+            seg_dx = x1 - x0
+            seg_dy = y1 - y0
+            seg_len = math.hypot(seg_dx, seg_dy)
+            if seg_len < 1e-6:
+                continue
+            ux, uy = seg_dx / seg_len, seg_dy / seg_len
+            nx, ny = -uy, ux
+            cursor = 0.0
+            while cursor + dist_to_next <= seg_len + 1e-9:
+                t = cursor + dist_to_next
+                cx = x0 + ux * t
+                cy = y0 + uy * t
+                if not _point_in_gaps(cx, cy, gap_discs):
+                    side = 1.0 if (index % 2 == 0) else -1.0
+                    px = cx + nx * side * curb_offset
+                    py = cy + ny * side * curb_offset
+                    if not _point_in_gaps(px, py, gap_discs):
+                        # Local +X mast points toward the roadway centreline.
+                        heading = math.degrees(
+                            math.atan2(-side * ny, -side * nx)
+                        )
+                        lamp = template.copyTo(self.city)
+                        lamp.setPos(px, py, road_top)
+                        lamp.setH(heading)
+                index += 1
+                cursor += dist_to_next
+                dist_to_next = spacing
+            dist_to_next = cursor + dist_to_next - seg_len
+
+    def _add_lights(
+        self,
+        preset: str = "day",
+        *,
+        sky_np: NodePath | None = None,
+        fog_mode: str = "exp",
+    ) -> None:
+        """Key / fill / ambient plus horizon-matched atmospheric fog.
+
+        ``preset`` is ``\"day\"``, ``\"golden_hour\"``, or ``\"dusk\"``. Fog
+        tints to ``sky_horizon_fog_color`` for the preset so distant towers
+        melt into the dome. Pass ``sky_np`` (or ensure a ``sky-root`` /
+        ``sky`` under ``render``) so the dome itself is excluded via
+        ``setFogOff(1)``.
+        """
+        if preset not in _LIGHT_PRESETS:
+            raise ValueError(
+                f"unknown light preset {preset!r}; expected one of "
+                f"{sorted(_LIGHT_PRESETS)}"
+            )
+        pal = _LIGHT_PRESETS[preset]
+
         ambient = AmbientLight("ambient")
-        ambient.setColor((0.34, 0.37, 0.42, 1))
+        ar, ag, ab = pal["ambient"]
+        ambient.setColor((ar, ag, ab, 1))
         ambient_np = self.render.attachNewNode(ambient)
         self.render.setLight(ambient_np)
 
-        # Warm late-morning key — no shadow map / shader-auto (those crushed FPS).
+        # Warm key — no shadow map / shader-auto (those crushed FPS).
         sun = DirectionalLight("sun")
-        sun.setColor((1.15, 1.05, 0.9, 1))
+        sr, sg, sb = pal["sun"]
+        sun.setColor((sr, sg, sb, 1))
         sun_np = self.render.attachNewNode(sun)
-        sun_np.setHpr(38, -48, 0)
+        sun_np.setHpr(*pal["sun_hpr"])
         self.render.setLight(sun_np)
 
         # Soft bounce from the opposite sky so towers don't go pure black.
         fill = DirectionalLight("fill")
-        fill.setColor((0.18, 0.22, 0.3, 1))
+        fr, fg, fb = pal["fill"]
+        fill.setColor((fr, fg, fb, 1))
         fill_np = self.render.attachNewNode(fill)
-        fill_np.setHpr(220, -25, 0)
+        fill_np.setHpr(*pal["fill_hpr"])
         self.render.setLight(fill_np)
         # Fixed-function lighting: same materials, far cheaper than setShaderAuto.
+
+        fog_rgb = sky_horizon_fog_color(
+            pal["horizon_cool"],
+            pal["horizon_warm"],
+            pal["glow_strength"],
+        )
+        fog = Fog("city-fog")
+        fog.setColor(*fog_rgb)
+        if fog_mode == "linear":
+            bounds = self.plan.framing_bounds()
+            extent = max(
+                bounds["right"] - bounds["left"],
+                bounds["city_north"] - bounds["city_south"],
+                1.0,
+            )
+            fog.setMode(Fog.MLinear)
+            # Soft onset mid-city; opaque past the far framing rim.
+            fog.setLinearRange(extent * 0.45, extent * 1.25)
+        else:
+            fog.setMode(Fog.MExponential)
+            fog.setExpDensity(0.00055)
+        fog_np = self.render.attachNewNode(fog)
+        self.render.setFog(fog)
+        self._fog = fog
+        self._fog_np = fog_np
+        self._light_preset = preset
+
+        if sky_np is None:
+            sky_np = self.render.find("**/sky-root")
+            if sky_np.isEmpty():
+                sky_np = self.render.find("**/sky")
+        if sky_np is not None and not sky_np.isEmpty():
+            sky_np.setFogOff(1)

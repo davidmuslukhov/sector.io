@@ -82,8 +82,7 @@ _MARK_LIFT = 0.001
 
 
 def _wave_id(x: float, y: float) -> int:
-    offset = (abs(x) + abs(y)) * 0.015
-    return int(offset % SIGNAL_WAVE_GROUPS)
+    return int((x + y) * 0.04) % SIGNAL_WAVE_GROUPS
 
 
 def _is_signal_route(arterial: dict) -> bool:
