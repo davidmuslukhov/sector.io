@@ -9,7 +9,7 @@ from panda3d.core import loadPrcFileData
 
 def configure() -> argparse.Namespace:
     """Apply window settings before Panda3D reads its config on import."""
-    parser = argparse.ArgumentParser(description="Open the Chicago, IL city scene.")
+    parser = argparse.ArgumentParser(description="Open the green base plate scene.")
     parser.add_argument(
         "--screenshot",
         metavar="PATH",

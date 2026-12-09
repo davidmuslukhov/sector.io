@@ -1,1 +1,1 @@
-"""Software-city Panda3D scene package."""
+"""Panda3D green base plate scene package."""

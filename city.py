@@ -1,4 +1,4 @@
-"""Thin shim so ``python city.py`` still launches the Chicago city scene."""
+"""Thin shim so ``python city.py`` still launches the base plate scene."""
 
 from city.__main__ import main
 
