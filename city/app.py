@@ -11,6 +11,7 @@ from panda3d.core import (
     BitMask32,
     DirectionalLight,
     Filename,
+    Fog,
     TextNode,
     Vec3,
 )
@@ -22,6 +23,15 @@ from city.airport import airport_footprint, airport_north_extent, build_airport
 from city.car import make_player_car
 from city.collision import CollisionWorld
 from city.downtown import build_downtown
+from city.fare import (
+    FarePayout,
+    compute_payout,
+    estimate_payout,
+    format_seconds,
+    leg_speed_bonus,
+    par_time,
+    path_length,
+)
 from city.gps import (
     DROPOFF_LINE_COLOR,
     FareZone,
@@ -29,13 +39,16 @@ from city.gps import (
     Navigator,
     PICKUP_LINE_COLOR,
     attach_highway_loop,
+    find_path_astar,
     make_graph_from_centers,
 )
-from city.materials import highway_material, lawn_material, road_material
+from city.materials import building_material, highway_material, lawn_material, road_material
 from city.mesh import box_instance, ring_sector_instance
 from city.minimap import MiniMap
+from city.npc_traffic import NpcTraffic
 from city.residential import build_townhouses
 from city.suburb import _OUTER_LOT_DEPTH, build_spur_housing
+from city.timeofday import Atmosphere, TimeOfDay
 from city.traffic_lights import build_traffic_lights
 from city.trees import build_ambiance_trees
 from city.university import build_university, university_radius
@@ -111,6 +124,8 @@ _CAR_ACCEL = 38.0
 _CAR_BRAKE = 48.0
 _CAR_COAST = 18.0
 _CAR_TURN_RATE = 280.0
+# Arrow keys steer at this fraction of A/D (gentle lane adjustments).
+_CAR_ARROW_STEER_SCALE = 0.3
 # Reach full turn authority by this speed (lower = snappier low-speed steering).
 _CAR_TURN_FULL_SPEED = 6.0
 _CAR_BOUNDS_PAD = 2.0
@@ -132,6 +147,15 @@ _GPS_ARRIVAL_RADIUS = 3.5
 _GPS_MIN_DEST_DIST = 40.0
 _FARE_ZONE_RADIUS = 5.0
 _FARE_LEG_MIN_DIST = 45.0
+_RECEIPT_SECONDS = 3.5
+
+# Shared window RGBs (must match downtown / residential / suburb).
+_GLASS_LIT_RGB = (0.35, 0.42, 0.5)
+_RESIDENTIAL_WINDOW_RGB = (0.2, 0.3, 0.38)
+_SUBURB_WINDOW_RGB = (0.22, 0.32, 0.4)
+_HEADLIGHT_EMIT_DAY = (0.35, 0.35, 0.28)
+_HEADLIGHT_EMIT_NIGHT = (0.95, 0.95, 0.72)
+_WINDOW_EMIT_NIGHT = (0.55, 0.42, 0.18)
 
 
 class CityApp(ShowBase):
@@ -145,10 +169,21 @@ class CityApp(ShowBase):
         self.camNode.setCameraMask(BitMask32.bit(0))
         self._playing = False
         self._map_mode = False
-        self._keys = {"w": False, "a": False, "s": False, "d": False}
+        self._keys = {
+            "w": False,
+            "a": False,
+            "s": False,
+            "d": False,
+            "arrow_left": False,
+            "arrow_right": False,
+        }
         self._car_speed = 0.0
         self._map_x = 0.0
         self._map_y = 0.0
+        self._time_of_day = TimeOfDay(hour=10.0)
+        self._last_clock_text = ""
+        self._last_window_glow = -1.0
+        self._last_headlight_boost = -1.0
 
         self._world = self.render.attachNewNode("world")
         self._colliders = CollisionWorld(cell_size=8.0)
@@ -166,10 +201,12 @@ class CityApp(ShowBase):
         self._build_traffic_lights()
         self._spawn_player_car()
         self._setup_gps()
+        self._spawn_npc_traffic()
         self._build_lighting()
         self._setup_camera()
         self._setup_minimap()
         self._setup_fps_counter()
+        self._setup_clock_hud()
         self._world.hide()
         if screenshot:
             self._start_driving()
@@ -178,6 +215,13 @@ class CityApp(ShowBase):
 
     def _show_title_screen(self) -> None:
         self.setBackgroundColor(1.0, 1.0, 1.0, 1)
+        if hasattr(self, "_clock_text"):
+            self._clock_text.hide()
+        if hasattr(self, "_gps_hud"):
+            self._gps_hud.hide()
+        if hasattr(self, "_fare_hud"):
+            self._fare_hud.hide()
+        self._cancel_receipt(roll_next=False)
         self._title_root = DirectFrame(
             frameColor=(1.0, 1.0, 1.0, 1.0),
             frameSize=(-2.0, 2.0, -2.0, 2.0),
@@ -232,20 +276,23 @@ class CityApp(ShowBase):
             return
         self._playing = True
         self._dismiss_title()
-        self.setBackgroundColor(0.7, 0.78, 0.88, 1)
         self._world.show()
+        self._apply_atmosphere(self._time_of_day.sample(), update_sky=True)
+        self._clock_text.show()
         self._bind_controls()
         self._roll_new_fare()
         self._minimap.show()
         self._minimap.update(self._player_car)
         self._update_camera()
+        if not self.taskMgr.hasTaskNamed("time-of-day"):
+            self.taskMgr.add(self._time_task, "time-of-day")
 
     def _enter_map_mode(self) -> None:
         if self._playing or self._map_mode:
             return
         self._map_mode = True
         self._dismiss_title()
-        self.setBackgroundColor(0.7, 0.78, 0.88, 1)
+        self._apply_atmosphere(self._time_of_day.sample(), update_sky=True)
         self._world.show()
         self._map_x = 0.0
         self._map_y = 0.0
@@ -682,6 +729,16 @@ class CityApp(ShowBase):
         )
         # "pickup" → drive to passenger · "dropoff" → deliver · "idle" → done
         self._fare_phase = "idle"
+        self._cash = 0.0
+        self._bonus_time = 0.0
+        self._pickup_elapsed = 0.0
+        self._dropoff_elapsed = 0.0
+        self._pickup_par = 0.0
+        self._dropoff_par = 0.0
+        self._pickup_dist = 0.0
+        self._dropoff_dist = 0.0
+        self._pickup_bonus_locked = 0.0
+        self._fare_receipt_pending = False
         self._gps_hud = OnscreenText(
             text="",
             parent=self.a2dTopLeft,
@@ -694,6 +751,19 @@ class CityApp(ShowBase):
         )
         self._gps_hud_text = ""
         self._gps_hud.hide()
+        self._fare_hud = OnscreenText(
+            text="",
+            parent=self.a2dTopLeft,
+            pos=(0.06, -0.28),
+            scale=0.038,
+            fg=(0.06, 0.12, 0.08, 0.95),
+            shadow=(1.0, 1.0, 1.0, 0.5),
+            align=TextNode.ALeft,
+            mayChange=True,
+        )
+        self._fare_hud_text = ""
+        self._fare_hud.hide()
+        self._receipt_root = None
 
     def _pick_far_node(
         self,
@@ -725,9 +795,10 @@ class CityApp(ShowBase):
 
     def _roll_new_fare(self) -> None:
         """Spawn a pickup zone and a drop-off zone; GPS guides to the pickup."""
+        self._cancel_receipt(roll_next=False)
         car_pos = self._player_car.getPos()
         pickup_id, pickup = self._pick_far_node(car_pos, min_dist=_GPS_MIN_DEST_DIST)
-        _drop_id, dropoff = self._pick_far_node(
+        drop_id, dropoff = self._pick_far_node(
             pickup,
             min_dist=_FARE_LEG_MIN_DIST,
             exclude={pickup_id},
@@ -743,47 +814,192 @@ class CityApp(ShowBase):
 
         self._gps_guidance.set_line_color(PICKUP_LINE_COLOR)
         path = self._gps.set_destination(car_pos, pickup)
+        self._pickup_dist = path_length(path)
+        drop_nodes = find_path_astar(self._gps_graph, pickup_id, drop_id)
+        drop_pts = [Vec3(self._gps_graph.nodes[nid]) for nid in drop_nodes]
+        self._dropoff_dist = path_length(drop_pts)
+        self._pickup_par = par_time(self._pickup_dist)
+        self._dropoff_par = par_time(self._dropoff_dist)
+        self._pickup_elapsed = 0.0
+        self._dropoff_elapsed = 0.0
+        self._pickup_bonus_locked = 0.0
+
         hops = max(0, len(path) - 1)
         self._gps_status = f"PICKUP  ·  {hops} turns  ·  R new fare"
         self._gps_hud.show()
+        self._fare_hud.show()
         self._update_gps_hud()
+        self._update_fare_hud()
 
     def _begin_dropoff_leg(self) -> None:
-        """Passenger boarded — switch GPS and markers to the drop-off zone."""
+        """Passenger boarded — freeze pickup timer and start the dropoff clock."""
         self._fare_phase = "dropoff"
+        self._pickup_bonus_locked = leg_speed_bonus(
+            self._pickup_elapsed, self._pickup_par
+        )
+        self._dropoff_elapsed = 0.0
         self._pickup_zone.hide()
         self._dropoff_zone.show()
         self._gps_guidance.set_line_color(DROPOFF_LINE_COLOR)
         car_pos = self._player_car.getPos()
         path = self._gps.set_destination(car_pos, self._fare_dropoff)
+        # Refresh dropoff par from the actual boarded route when it differs.
+        boarded_dist = path_length(path)
+        if boarded_dist > 1.0:
+            self._dropoff_dist = boarded_dist
+            self._dropoff_par = par_time(boarded_dist)
         hops = max(0, len(path) - 1)
         self._gps_status = f"DROPOFF  ·  {hops} turns  ·  R new fare"
         self._update_gps_hud()
+        self._update_fare_hud()
 
     def _complete_fare(self) -> None:
-        """Passenger delivered — clear route and roll the next job."""
+        """Passenger delivered — settle payout, show receipt, then roll next job."""
+        payout = compute_payout(
+            dropoff_distance=self._dropoff_dist,
+            pickup_elapsed=self._pickup_elapsed,
+            pickup_par=self._pickup_par,
+            dropoff_elapsed=self._dropoff_elapsed,
+            dropoff_par=self._dropoff_par,
+        )
+        self._cash += payout.total
+        self._bonus_time += payout.bonus_time
         self._fare_phase = "idle"
         self._gps.clear()
         self._gps_guidance.clear()
         self._pickup_zone.hide()
         self._dropoff_zone.hide()
-        self._gps_status = "Fare complete!"
+        self._gps_status = f"{payout.rank}  ·  +${payout.total:.0f}"
         self._update_gps_hud()
-        self._roll_new_fare()
+        self._update_fare_hud()
+        self._show_receipt(payout)
+        self._fare_receipt_pending = True
+        if self.taskMgr.hasTaskNamed("fare-receipt"):
+            self.taskMgr.remove("fare-receipt")
+        self.taskMgr.doMethodLater(
+            _RECEIPT_SECONDS, self._after_receipt, "fare-receipt"
+        )
+
+    def _after_receipt(self, task):
+        self._hide_receipt()
+        self._fare_receipt_pending = False
+        if self._playing:
+            self._roll_new_fare()
+        return task.done
+
+    def _cancel_receipt(self, *, roll_next: bool) -> None:
+        if self.taskMgr.hasTaskNamed("fare-receipt"):
+            self.taskMgr.remove("fare-receipt")
+        self._hide_receipt()
+        was_pending = self._fare_receipt_pending
+        self._fare_receipt_pending = False
+        if roll_next and was_pending and self._playing:
+            self._roll_new_fare()
+
+    def _show_receipt(self, payout: FarePayout) -> None:
+        self._hide_receipt()
+        self._receipt_root = DirectFrame(
+            frameColor=(0.08, 0.09, 0.1, 0.88),
+            frameSize=(-0.55, 0.55, -0.38, 0.38),
+            pos=(0.0, 0.0, 0.12),
+            parent=self.aspect2d,
+        )
+        DirectLabel(
+            text=payout.rank,
+            parent=self._receipt_root,
+            pos=(0.0, 0.0, 0.26),
+            scale=0.08,
+            text_fg=(1.0, 0.92, 0.35, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+        )
+        body = (
+            f"Pickup  {format_seconds(payout.pickup_elapsed)}"
+            f" / {format_seconds(payout.pickup_par)}"
+            f"   +${payout.pickup_bonus:.0f}\n"
+            f"Dropoff {format_seconds(payout.dropoff_elapsed)}"
+            f" / {format_seconds(payout.dropoff_par)}"
+            f"   +${payout.dropoff_bonus:.0f}\n"
+            f"Base fare                ${payout.base_fare:.0f}\n"
+            f"Tier ×{payout.multiplier:.2f}"
+            f"            +{payout.bonus_time:.0f}s bonus\n"
+            f"─────────────────────\n"
+            f"TOTAL                    ${payout.total:.0f}"
+        )
+        DirectLabel(
+            text=body,
+            parent=self._receipt_root,
+            pos=(0.0, 0.0, 0.02),
+            scale=0.042,
+            text_fg=(0.95, 0.96, 0.98, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+        )
+
+    def _hide_receipt(self) -> None:
+        root = getattr(self, "_receipt_root", None)
+        if root is not None:
+            root.destroy()
+            self._receipt_root = None
 
     def _update_fare_zones(self) -> None:
         """Detect entering the active zone and advance the fare state machine."""
+        if self._fare_receipt_pending:
+            return
         car_pos = self._player_car.getPos()
         if self._fare_phase == "pickup" and self._pickup_zone.contains(car_pos):
             self._begin_dropoff_leg()
         elif self._fare_phase == "dropoff" and self._dropoff_zone.contains(car_pos):
             self._complete_fare()
 
+    def _tick_fare_timers(self, dt: float) -> None:
+        if self._fare_phase == "pickup":
+            self._pickup_elapsed += dt
+        elif self._fare_phase == "dropoff":
+            self._dropoff_elapsed += dt
+
     def _set_gps_hud_text(self, text: str) -> None:
         if text == self._gps_hud_text:
             return
         self._gps_hud_text = text
         self._gps_hud.setText(text)
+
+    def _set_fare_hud_text(self, text: str) -> None:
+        if text == self._fare_hud_text:
+            return
+        self._fare_hud_text = text
+        self._fare_hud.setText(text)
+
+    def _update_fare_hud(self) -> None:
+        phase = getattr(self, "_fare_phase", "idle")
+        cash_line = f"${self._cash:.0f}"
+        if self._bonus_time > 0.05:
+            cash_line += f"   ·   +{self._bonus_time:.0f}s bank"
+        if phase == "pickup":
+            self._set_fare_hud_text(
+                f"{cash_line}\n"
+                f"Pickup Time  {format_seconds(self._pickup_elapsed)}"
+                f"  /  par {format_seconds(self._pickup_par)}"
+            )
+            return
+        if phase == "dropoff":
+            est = estimate_payout(
+                dropoff_distance=self._dropoff_dist,
+                pickup_elapsed=self._pickup_elapsed,
+                pickup_par=self._pickup_par,
+                dropoff_elapsed=self._dropoff_elapsed,
+                dropoff_par=self._dropoff_par,
+            )
+            self._set_fare_hud_text(
+                f"{cash_line}\n"
+                f"Pickup  {format_seconds(self._pickup_elapsed)}"
+                f"   +${self._pickup_bonus_locked:.0f}\n"
+                f"Dropoff Time  {format_seconds(self._dropoff_elapsed)}"
+                f"  /  par {format_seconds(self._dropoff_par)}\n"
+                f"Est. payout  ~${est.total:.0f}  ({est.rank})"
+            )
+            return
+        self._set_fare_hud_text(cash_line)
 
     def _update_gps_hud(self) -> None:
         phase = getattr(self, "_fare_phase", "idle")
@@ -821,12 +1037,105 @@ class CityApp(ShowBase):
         ambient.setColor((0.45, 0.48, 0.5, 1))
         ambient_np = self.render.attachNewNode(ambient)
         self.render.setLight(ambient_np)
+        self._ambient_light = ambient
 
         sun = DirectionalLight("sun")
         sun.setColor((0.95, 0.92, 0.85, 1))
         sun_np = self.render.attachNewNode(sun)
         sun_np.setHpr(45, -55, 0)
         self.render.setLight(sun_np)
+        self._sun_light = sun
+        self._sun_np = sun_np
+
+        fog = Fog("atmosphere")
+        fog.setColor(0.72, 0.78, 0.86)
+        fog.setExpDensity(0.00008)
+        self.render.setFog(fog)
+        self._fog = fog
+
+        # Shared building materials lit by night window glow.
+        self._night_window_mats = (
+            building_material(_GLASS_LIT_RGB),
+            building_material(_RESIDENTIAL_WINDOW_RGB),
+            building_material(_SUBURB_WINDOW_RGB),
+        )
+        self._headlight_mat = self._player_car.getPythonTag("headlight_material")
+        self._npc_headlight_mat = self._npc_traffic.headlight_material
+
+    def _spawn_npc_traffic(self) -> None:
+        """Populate the road graph with cruising NPC cars."""
+        self._npc_traffic = NpcTraffic(
+            self._world,
+            self._gps_graph,
+            count=14,
+            surface_z=self._road_surface_z,
+        )
+        if not self.taskMgr.hasTaskNamed("npc-traffic"):
+            self.taskMgr.add(self._npc_traffic_task, "npc-traffic")
+
+    def _npc_traffic_task(self, task):
+        if not (self._playing or self._map_mode):
+            return task.cont
+        dt = min(self.clock.getDt(), 0.05)
+        self._npc_traffic.update(dt)
+        return task.cont
+
+    def _setup_clock_hud(self) -> None:
+        self._clock_text = OnscreenText(
+            text="10:00",
+            parent=self.a2dTopRight,
+            pos=(-0.04, -0.06),
+            scale=0.05,
+            fg=(0.08, 0.1, 0.12, 0.92),
+            shadow=(1.0, 1.0, 1.0, 0.45),
+            align=TextNode.ARight,
+            mayChange=True,
+        )
+        self._clock_text.hide()
+        self._last_clock_text = "10:00"
+
+    def _time_task(self, task):
+        if not self._playing:
+            return task.cont
+        dt = min(self.clock.getDt(), 0.05)
+        self._time_of_day.advance(dt)
+        atm = self._time_of_day.sample()
+        self._apply_atmosphere(atm, update_sky=True)
+        clock = self._time_of_day.clock_text()
+        if clock != self._last_clock_text:
+            self._last_clock_text = clock
+            self._clock_text.setText(clock)
+        return task.cont
+
+    def _apply_atmosphere(self, atm: Atmosphere, *, update_sky: bool) -> None:
+        self._ambient_light.setColor((*atm.ambient, 1))
+        self._sun_light.setColor((*atm.sun, 1))
+        self._sun_np.setHpr(*atm.sun_hpr)
+        self._fog.setColor(*atm.fog_color)
+        self._fog.setExpDensity(atm.fog_density)
+        if update_sky:
+            self.setBackgroundColor(*atm.sky, 1)
+        self._apply_night_glow(atm.window_glow, atm.headlight_boost)
+
+    def _apply_night_glow(self, window_glow: float, headlight_boost: float) -> None:
+        if abs(window_glow - self._last_window_glow) > 0.01:
+            self._last_window_glow = window_glow
+            er = _WINDOW_EMIT_NIGHT[0] * window_glow
+            eg = _WINDOW_EMIT_NIGHT[1] * window_glow
+            eb = _WINDOW_EMIT_NIGHT[2] * window_glow
+            for mat in self._night_window_mats:
+                mat.setEmission((er, eg, eb, 1))
+        if abs(headlight_boost - self._last_headlight_boost) > 0.01:
+            self._last_headlight_boost = headlight_boost
+            t = headlight_boost
+            r = _HEADLIGHT_EMIT_DAY[0] + (_HEADLIGHT_EMIT_NIGHT[0] - _HEADLIGHT_EMIT_DAY[0]) * t
+            g = _HEADLIGHT_EMIT_DAY[1] + (_HEADLIGHT_EMIT_NIGHT[1] - _HEADLIGHT_EMIT_DAY[1]) * t
+            b = _HEADLIGHT_EMIT_DAY[2] + (_HEADLIGHT_EMIT_NIGHT[2] - _HEADLIGHT_EMIT_DAY[2]) * t
+            emit = (r, g, b, 1)
+            if self._headlight_mat is not None:
+                self._headlight_mat.setEmission(emit)
+            if self._npc_headlight_mat is not None:
+                self._npc_headlight_mat.setEmission(emit)
 
     def _setup_camera(self) -> None:
         self.camLens.setFar(_CAMERA_FAR)
@@ -1039,6 +1348,11 @@ class CityApp(ShowBase):
             steer += 1.0
         if self._keys["d"]:
             steer -= 1.0
+        if self._keys["arrow_left"]:
+            steer += _CAR_ARROW_STEER_SCALE
+        if self._keys["arrow_right"]:
+            steer -= _CAR_ARROW_STEER_SCALE
+        steer = max(-1.0, min(1.0, steer))
         if steer != 0.0 and abs(self._car_speed) > 0.08:
             # Full turn authority comes on quickly; reverse flips steer direction.
             speed_factor = min(1.0, abs(self._car_speed) / _CAR_TURN_FULL_SPEED)
@@ -1079,13 +1393,22 @@ class CityApp(ShowBase):
             hit_solid = True
         x = max(x_lo, min(x_hi, x))
         y = max(y_lo, min(y_hi, y))
+        # Soft bump off NPC traffic (they stay on their centerline path).
+        nx, ny = self._npc_traffic.soft_push_player(x, y, radius)
+        if abs(nx - x) > 1e-5 or abs(ny - y) > 1e-5:
+            hit_solid = True
+            x, y = nx, ny
+            x = max(x_lo, min(x_hi, x))
+            y = max(y_lo, min(y_hi, y))
         if hit_solid:
             self._car_speed *= 0.35
         self._player_car.setPos(x, y, self._road_surface_z)
         self._gps.update(self._player_car.getPos())
+        self._tick_fare_timers(dt)
         self._update_fare_zones()
         self._gps_guidance.update(self._player_car, self._gps, dt=dt)
         self._update_gps_hud()
+        self._update_fare_hud()
         self._minimap.update(self._player_car)
         self._update_camera()
         return task.cont

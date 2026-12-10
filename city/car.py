@@ -133,6 +133,9 @@ def make_player_car(
         tail.setPos(x, -0.71, floor_z + 0.16)
         tail.setMaterial(taillight, 1)
 
+    # Shared material so day/night can boost headlight emission.
+    root.setPythonTag("headlight_material", headlight)
+
     # --- Mirrors ---
     for x, sx in ((-0.32, -1.0), (0.32, 1.0)):
         mirror = box_instance(root, 0.08, 0.05, 0.05)
@@ -159,4 +162,90 @@ def make_player_car(
             hub.setMaterial(rim, 1)
 
     # Slightly longer nose so it reads as a cab, not a van.
+    return root
+
+
+# Shared so day/night can boost every NPC headlight at once.
+_NPC_HEADLIGHT: Material | None = None
+
+
+def npc_headlight_material() -> Material:
+    """Shared NPC headlight material (emission driven by time-of-day)."""
+    global _NPC_HEADLIGHT
+    if _NPC_HEADLIGHT is None:
+        _NPC_HEADLIGHT = _mat(
+            (0.95, 0.95, 0.85),
+            specular=(0.8, 0.8, 0.7),
+            shininess=100,
+            emission=(0.28, 0.28, 0.22),
+        )
+    return _NPC_HEADLIGHT
+
+
+def make_npc_car(
+    parent: NodePath,
+    *,
+    colour: tuple[float, float, float] = (0.75, 0.2, 0.18),
+) -> NodePath:
+    """Cheap sedan silhouette for traffic — body, cabin, wheels, lamps."""
+    root = parent.attachNewNode("npc-car")
+    paint = car_material(colour)
+    dark = _mat((0.08, 0.08, 0.09), specular=(0.15, 0.15, 0.15), shininess=20)
+    rubber = _mat(
+        (0.05, 0.05, 0.05),
+        ambient_scale=0.5,
+        specular=(0.05, 0.05, 0.05),
+        shininess=8,
+    )
+    glass = _mat(
+        (0.18, 0.28, 0.38),
+        ambient_scale=0.4,
+        specular=(0.55, 0.6, 0.65),
+        shininess=90,
+    )
+    headlight = npc_headlight_material()
+    taillight = _mat(
+        (0.75, 0.08, 0.06),
+        specular=(0.4, 0.1, 0.08),
+        shininess=60,
+        emission=(0.2, 0.02, 0.01),
+    )
+
+    wheel_r = 0.12
+    floor_z = wheel_r * 0.92
+
+    body = box_instance(root, 0.56, 1.2, 0.22)
+    body.setPos(0.0, 0.0, floor_z + 0.14)
+    body.setMaterial(paint, 1)
+
+    cabin = box_instance(root, 0.5, 0.55, 0.24)
+    cabin.setPos(0.0, -0.05, floor_z + 0.34)
+    cabin.setMaterial(paint, 1)
+
+    windshield = box_instance(root, 0.46, 0.04, 0.18)
+    windshield.setPos(0.0, 0.22, floor_z + 0.36)
+    windshield.setP(-35.0)
+    windshield.setMaterial(glass, 1)
+
+    for x in (-0.18, 0.18):
+        lamp = box_instance(root, 0.1, 0.03, 0.05)
+        lamp.setPos(x, 0.62, floor_z + 0.15)
+        lamp.setMaterial(headlight, 1)
+        tail = box_instance(root, 0.12, 0.03, 0.04)
+        tail.setPos(x, -0.62, floor_z + 0.15)
+        tail.setMaterial(taillight, 1)
+
+    bumper_f = box_instance(root, 0.58, 0.08, 0.08)
+    bumper_f.setPos(0.0, 0.58, floor_z + 0.08)
+    bumper_f.setMaterial(dark, 1)
+    bumper_r = box_instance(root, 0.58, 0.08, 0.08)
+    bumper_r.setPos(0.0, -0.58, floor_z + 0.08)
+    bumper_r.setMaterial(dark, 1)
+
+    for x in (-0.24, 0.24):
+        for y in (0.34, -0.34):
+            tire = cylinder_instance(root, wheel_r, 0.08, segments=12)
+            tire.setPos(x, y, wheel_r)
+            tire.setMaterial(rubber, 1)
+
     return root
