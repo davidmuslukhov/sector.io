@@ -31,6 +31,8 @@ def configure() -> argparse.Namespace:
     loadPrcFileData("", "multisamples 0")
     # Roads are untextured; anisotropy does nothing useful here.
     loadPrcFileData("", "texture-anisotropic-degree 1")
+    # Parallel cull + draw when the driver supports it.
+    loadPrcFileData("", "threading-model Cull/Draw")
     # No audio in this viewer — skip mixer init cost.
     loadPrcFileData("", "audio-library-name null")
     # Skip unused fixed-function extras.
