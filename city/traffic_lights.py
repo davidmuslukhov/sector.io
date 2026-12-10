@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from panda3d.core import Material, NodePath
 
 from city.mesh import box_instance
-
 # Phase timing (seconds).
 _NS_GREEN = 8.0
 _YELLOW = 2.0
@@ -59,8 +59,19 @@ class SignalHead:
 
 
 @dataclass
+class SignalJunction:
+    """Asphalt box for one signalized cross (center + half extents)."""
+
+    x: float
+    y: float
+    half_x: float
+    half_y: float
+
+
+@dataclass
 class TrafficLightSystem:
     heads: list[SignalHead] = field(default_factory=list)
+    junctions: list[SignalJunction] = field(default_factory=list)
     _phase: str = ""
 
     def update(self, time_s: float) -> None:
@@ -72,6 +83,148 @@ class TrafficLightSystem:
         for head in self.heads:
             state = ns_state if head.axis == "ns" else ew_state
             _apply_state(head, state)
+
+    def axis_state(self, axis: str) -> str:
+        """Return ``\"red\"`` / ``\"yellow\"`` / ``\"green\"`` for ``ns`` or ``ew``."""
+        phase = self._phase or "all_red_a"
+        ns_state, ew_state = _states_for_phase(phase)
+        return ns_state if axis == "ns" else ew_state
+
+    def is_red_for_axis(self, axis: str) -> bool:
+        return self.axis_state(axis) == "red"
+
+    def red_light_violation(
+        self,
+        x: float,
+        y: float,
+        heading_deg: float,
+        speed: float,
+        *,
+        min_speed: float = 4.0,
+        pad: float = 1.4,
+    ) -> bool:
+        """True when the player is crossing a signalized junction against a red."""
+        if abs(speed) < min_speed or not self.junctions:
+            return False
+        heading = math.radians(heading_deg)
+        fx = -math.sin(heading)
+        fy = math.cos(heading)
+        # Dominant travel axis from forward vector (+Y = north).
+        axis = "ns" if abs(fy) >= abs(fx) else "ew"
+        if not self.is_red_for_axis(axis):
+            return False
+        for j in self.junctions:
+            if abs(x - j.x) <= j.half_x + pad and abs(y - j.y) <= j.half_y + pad:
+                return True
+        return False
+
+    def signal_speed_cap(
+        self,
+        x: float,
+        y: float,
+        heading_deg: float,
+        speed: float,
+        *,
+        look_ahead: float = 16.0,
+        stop_line: float = 1.15,
+    ) -> float | None:
+        """Max speed while approaching a signal, or ``None`` if unrestricted.
+
+        NPCs (and anything else) can treat ``0`` as a full stop before the box
+        on red, ease for yellow, and ignore green / already-inside cases.
+        """
+        if not self.junctions:
+            return None
+        heading = math.radians(heading_deg)
+        fx = -math.sin(heading)
+        fy = math.cos(heading)
+        axis = "ns" if abs(fy) >= abs(fx) else "ew"
+        state = self.axis_state(axis)
+        if state == "green":
+            return None
+
+        best_dist = float("inf")
+        for j in self.junctions:
+            # Vector from vehicle to junction center.
+            dx = j.x - x
+            dy = j.y - y
+            ahead = dx * fx + dy * fy
+            if ahead < -1.0:
+                continue  # already past the cross
+            # Lateral miss: skip junctions we are not aimed at.
+            lateral = abs(-dy * fx + dx * fy)
+            half_lat = j.half_x if axis == "ns" else j.half_y
+            if lateral > half_lat + 2.5:
+                continue
+            # Distance to the near edge of the asphalt box (stop line).
+            half_along = j.half_y if axis == "ns" else j.half_x
+            dist_to_line = ahead - half_along - stop_line
+            # Already inside / past this junction — keep clearing; check others.
+            if dist_to_line < -0.25:
+                continue
+            if dist_to_line < best_dist:
+                best_dist = dist_to_line
+
+        if best_dist == float("inf") or best_dist > look_ahead:
+            return None
+
+        if state == "red":
+            if best_dist <= 0.55:
+                return 0.0
+            # Ease in; hard-stop only at the line so queues don't form 15m back.
+            return max(0.0, min(speed, 2.0 + best_dist * 0.7))
+
+        # Yellow: stop if we can comfortably; otherwise clear the box.
+        stop_needed = (speed * speed) / (2.0 * 12.0) + 0.8
+        if best_dist > stop_needed:
+            if best_dist <= 0.55:
+                return 0.0
+            return max(0.0, min(speed, 2.0 + best_dist * 0.75))
+        return None
+
+    def junction_containing(
+        self, x: float, y: float, *, pad: float = 0.35
+    ) -> SignalJunction | None:
+        """Return the signalized junction containing ``(x, y)``, if any."""
+        for j in self.junctions:
+            if abs(x - j.x) <= j.half_x + pad and abs(y - j.y) <= j.half_y + pad:
+                return j
+        return None
+
+    def approaching_junction(
+        self,
+        x: float,
+        y: float,
+        heading_deg: float,
+        *,
+        max_dist: float = 10.0,
+        stop_line: float = 1.15,
+    ) -> tuple[SignalJunction, float] | None:
+        """Nearest junction ahead and distance to its stop line, or ``None``."""
+        if not self.junctions:
+            return None
+        heading = math.radians(heading_deg)
+        fx = -math.sin(heading)
+        fy = math.cos(heading)
+        axis = "ns" if abs(fy) >= abs(fx) else "ew"
+        best: tuple[SignalJunction, float] | None = None
+        for j in self.junctions:
+            dx = j.x - x
+            dy = j.y - y
+            ahead = dx * fx + dy * fy
+            if ahead < -0.5:
+                continue
+            lateral = abs(-dy * fx + dx * fy)
+            half_lat = j.half_x if axis == "ns" else j.half_y
+            if lateral > half_lat + 2.5:
+                continue
+            half_along = j.half_y if axis == "ns" else j.half_x
+            dist_to_line = ahead - half_along - stop_line
+            if dist_to_line < -0.25 or dist_to_line > max_dist:
+                continue
+            if best is None or dist_to_line < best[1]:
+                best = (j, dist_to_line)
+        return best
 
 
 def _phase_at(time_s: float) -> str:
@@ -188,6 +341,7 @@ def _add_cross(
     surface_z: float,
 ) -> None:
     """Four corner poles; each faces one approach."""
+    system.junctions.append(SignalJunction(x=cx, y=cy, half_x=half_x, half_y=half_y))
     # Corner inset from the asphalt edge.
     ox = half_x + 1.1
     oy = half_y + 1.1

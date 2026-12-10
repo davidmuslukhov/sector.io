@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 import sys
+from pathlib import Path
 
 from panda3d.core import (
     AmbientLight,
@@ -23,6 +24,7 @@ from city.airport import airport_footprint, airport_north_extent, build_airport
 from city.car import make_player_car
 from city.collision import CollisionWorld
 from city.downtown import build_downtown
+from city.enforcement import EnforcementManager, PlayerDriveState
 from city.fare import (
     FarePayout,
     compute_payout,
@@ -148,6 +150,7 @@ _GPS_MIN_DEST_DIST = 40.0
 _FARE_ZONE_RADIUS = 5.0
 _FARE_LEG_MIN_DIST = 45.0
 _RECEIPT_SECONDS = 3.5
+_HIGHSCORE_PATH = Path.home() / ".crazy_taxi_highscore"
 
 # Shared window RGBs (must match downtown / residential / suburb).
 _GLASS_LIT_RGB = (0.35, 0.42, 0.5)
@@ -184,6 +187,7 @@ class CityApp(ShowBase):
         self._last_clock_text = ""
         self._last_window_glow = -1.0
         self._last_headlight_boost = -1.0
+        self._high_score = self._load_high_score()
 
         self._world = self.render.attachNewNode("world")
         self._colliders = CollisionWorld(cell_size=8.0)
@@ -202,11 +206,13 @@ class CityApp(ShowBase):
         self._spawn_player_car()
         self._setup_gps()
         self._spawn_npc_traffic()
+        self._spawn_enforcement()
         self._build_lighting()
         self._setup_camera()
         self._setup_minimap()
         self._setup_fps_counter()
         self._setup_clock_hud()
+        self._camera_shake = 0.0
         self._world.hide()
         if screenshot:
             self._start_driving()
@@ -219,8 +225,16 @@ class CityApp(ShowBase):
             self._clock_text.hide()
         if hasattr(self, "_gps_hud"):
             self._gps_hud.hide()
+        if hasattr(self, "_score_hud"):
+            self._score_hud.hide()
         if hasattr(self, "_fare_hud"):
             self._fare_hud.hide()
+        if hasattr(self, "_patrol_hud"):
+            self._patrol_hud.hide()
+        if hasattr(self, "_pursuit_hud"):
+            self._pursuit_hud.hide()
+        if hasattr(self, "_enforcement_flash"):
+            self._enforcement_flash.hide()
         self._cancel_receipt(roll_next=False)
         self._title_root = DirectFrame(
             frameColor=(1.0, 1.0, 1.0, 1.0),
@@ -230,9 +244,19 @@ class CityApp(ShowBase):
         DirectLabel(
             text="Crazy Taxi",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.28),
+            pos=(0.0, 0.0, 0.32),
             scale=0.16,
             text_fg=(0.08, 0.08, 0.1, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+            relief=None,
+        )
+        DirectLabel(
+            text=f"High Score  ${self._high_score:.0f}",
+            parent=self._title_root,
+            pos=(0.0, 0.0, 0.10),
+            scale=0.065,
+            text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
             relief=None,
@@ -240,7 +264,7 @@ class CityApp(ShowBase):
         DirectButton(
             text="Start Driving",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.12),
+            pos=(0.0, 0.0, -0.14),
             scale=0.075,
             pad=(0.45, 0.28),
             text_fg=(1.0, 1.0, 1.0, 1),
@@ -253,7 +277,7 @@ class CityApp(ShowBase):
         DirectButton(
             text="Map View",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.30),
+            pos=(0.0, 0.0, -0.32),
             scale=0.075,
             pad=(0.45, 0.28),
             text_fg=(0.12, 0.1, 0.05, 1),
@@ -271,16 +295,45 @@ class CityApp(ShowBase):
             title.destroy()
             self._title_root = None
 
+    @staticmethod
+    def _load_high_score() -> float:
+        try:
+            return max(0.0, float(_HIGHSCORE_PATH.read_text(encoding="utf-8").strip()))
+        except (OSError, ValueError):
+            return 0.0
+
+    def _save_high_score(self) -> None:
+        try:
+            _HIGHSCORE_PATH.write_text(f"{self._high_score:.0f}\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _maybe_update_high_score(self) -> None:
+        if self._cash <= self._high_score:
+            return
+        self._high_score = self._cash
+        self._save_high_score()
+
     def _start_driving(self) -> None:
         if self._playing or self._map_mode:
             return
         self._playing = True
+        self._cash = 0.0
+        self._bonus_time = 0.0
+        self._camera_shake = 0.0
+        if hasattr(self, "_enforcement"):
+            self._enforcement.reset()
         self._dismiss_title()
         self._world.show()
         self._apply_atmosphere(self._time_of_day.sample(), update_sky=True)
         self._clock_text.show()
         self._bind_controls()
         self._roll_new_fare()
+        if hasattr(self, "_patrol_hud"):
+            self._patrol_hud.show()
+            self._update_patrol_hud()
+        if hasattr(self, "_pursuit_hud"):
+            self._pursuit_hud.hide()
         self._minimap.show()
         self._minimap.update(self._player_car)
         self._update_camera()
@@ -751,6 +804,18 @@ class CityApp(ShowBase):
         )
         self._gps_hud_text = ""
         self._gps_hud.hide()
+        self._score_hud = OnscreenText(
+            text="Score  $0",
+            parent=self.a2dTopRight,
+            pos=(-0.04, -0.14),
+            scale=0.055,
+            fg=(0.05, 0.18, 0.08, 0.98),
+            shadow=(1.0, 1.0, 1.0, 0.55),
+            align=TextNode.ARight,
+            mayChange=True,
+        )
+        self._score_hud_text = "Score  $0"
+        self._score_hud.hide()
         self._fare_hud = OnscreenText(
             text="",
             parent=self.a2dTopLeft,
@@ -763,6 +828,43 @@ class CityApp(ShowBase):
         )
         self._fare_hud_text = ""
         self._fare_hud.hide()
+        self._patrol_hud = OnscreenText(
+            text="PATROL LEVEL: ☆☆☆☆",
+            parent=self.a2dTopRight,
+            pos=(-0.04, -0.22),
+            scale=0.038,
+            fg=(0.18, 0.22, 0.35, 0.95),
+            shadow=(1.0, 1.0, 1.0, 0.5),
+            align=TextNode.ARight,
+            mayChange=True,
+        )
+        self._patrol_hud_text = "PATROL LEVEL: ☆☆☆☆"
+        self._patrol_hud.hide()
+        self._pursuit_hud = OnscreenText(
+            text="",
+            parent=self.a2dBottomCenter,
+            pos=(0.0, 0.14),
+            scale=0.045,
+            fg=(0.95, 0.2, 0.15, 0.98),
+            shadow=(0.0, 0.0, 0.0, 0.55),
+            align=TextNode.ACenter,
+            mayChange=True,
+        )
+        self._pursuit_hud_text = ""
+        self._pursuit_hud.hide()
+        self._enforcement_flash = OnscreenText(
+            text="",
+            parent=self.aspect2d,
+            pos=(0.0, 0.55),
+            scale=0.07,
+            fg=(1.0, 0.92, 0.25, 1.0),
+            shadow=(0.0, 0.0, 0.0, 0.65),
+            align=TextNode.ACenter,
+            mayChange=True,
+        )
+        self._enforcement_flash_text = ""
+        self._enforcement_flash_timer = 0.0
+        self._enforcement_flash.hide()
         self._receipt_root = None
 
     def _pick_far_node(
@@ -827,8 +929,13 @@ class CityApp(ShowBase):
         hops = max(0, len(path) - 1)
         self._gps_status = f"PICKUP  ·  {hops} turns  ·  R new fare"
         self._gps_hud.show()
+        self._score_hud.show()
         self._fare_hud.show()
+        if hasattr(self, "_patrol_hud"):
+            self._patrol_hud.show()
+            self._update_patrol_hud()
         self._update_gps_hud()
+        self._update_score_hud()
         self._update_fare_hud()
 
     def _begin_dropoff_leg(self) -> None:
@@ -864,6 +971,7 @@ class CityApp(ShowBase):
         )
         self._cash += payout.total
         self._bonus_time += payout.bonus_time
+        self._maybe_update_high_score()
         self._fare_phase = "idle"
         self._gps.clear()
         self._gps_guidance.clear()
@@ -871,6 +979,7 @@ class CityApp(ShowBase):
         self._dropoff_zone.hide()
         self._gps_status = f"{payout.rank}  ·  +${payout.total:.0f}"
         self._update_gps_hud()
+        self._update_score_hud()
         self._update_fare_hud()
         self._show_receipt(payout)
         self._fare_receipt_pending = True
@@ -964,20 +1073,30 @@ class CityApp(ShowBase):
         self._gps_hud_text = text
         self._gps_hud.setText(text)
 
+    def _set_score_hud_text(self, text: str) -> None:
+        if text == self._score_hud_text:
+            return
+        self._score_hud_text = text
+        self._score_hud.setText(text)
+
     def _set_fare_hud_text(self, text: str) -> None:
         if text == self._fare_hud_text:
             return
         self._fare_hud_text = text
         self._fare_hud.setText(text)
 
+    def _update_score_hud(self) -> None:
+        self._set_score_hud_text(f"Score  ${self._cash:.0f}")
+
     def _update_fare_hud(self) -> None:
         phase = getattr(self, "_fare_phase", "idle")
-        cash_line = f"${self._cash:.0f}"
+        bank_line = ""
         if self._bonus_time > 0.05:
-            cash_line += f"   ·   +{self._bonus_time:.0f}s bank"
+            bank_line = f"+{self._bonus_time:.0f}s bank"
         if phase == "pickup":
+            prefix = f"{bank_line}\n" if bank_line else ""
             self._set_fare_hud_text(
-                f"{cash_line}\n"
+                f"{prefix}"
                 f"Pickup Time  {format_seconds(self._pickup_elapsed)}"
                 f"  /  par {format_seconds(self._pickup_par)}"
             )
@@ -990,8 +1109,9 @@ class CityApp(ShowBase):
                 dropoff_elapsed=self._dropoff_elapsed,
                 dropoff_par=self._dropoff_par,
             )
+            prefix = f"{bank_line}\n" if bank_line else ""
             self._set_fare_hud_text(
-                f"{cash_line}\n"
+                f"{prefix}"
                 f"Pickup  {format_seconds(self._pickup_elapsed)}"
                 f"   +${self._pickup_bonus_locked:.0f}\n"
                 f"Dropoff Time  {format_seconds(self._dropoff_elapsed)}"
@@ -999,7 +1119,7 @@ class CityApp(ShowBase):
                 f"Est. payout  ~${est.total:.0f}  ({est.rank})"
             )
             return
-        self._set_fare_hud_text(cash_line)
+        self._set_fare_hud_text(bank_line)
 
     def _update_gps_hud(self) -> None:
         phase = getattr(self, "_fare_phase", "idle")
@@ -1069,6 +1189,8 @@ class CityApp(ShowBase):
             self._gps_graph,
             count=14,
             surface_z=self._road_surface_z,
+            traffic_lights=self._traffic_light_system,
+            arterial_index=_ARTERIAL_INDEX,
         )
         if not self.taskMgr.hasTaskNamed("npc-traffic"):
             self.taskMgr.add(self._npc_traffic_task, "npc-traffic")
@@ -1077,8 +1199,87 @@ class CityApp(ShowBase):
         if not (self._playing or self._map_mode):
             return task.cont
         dt = min(self.clock.getDt(), 0.05)
-        self._npc_traffic.update(dt)
+        player_x = player_y = None
+        player_speed = 0.0
+        if self._playing and hasattr(self, "_player_car"):
+            player_x = self._player_car.getX()
+            player_y = self._player_car.getY()
+            player_speed = self._car_speed
+        self._npc_traffic.update(
+            dt,
+            player_x=player_x,
+            player_y=player_y,
+            player_speed=player_speed,
+        )
         return task.cont
+
+    def _spawn_enforcement(self) -> None:
+        """Speed-trap / traffic-enforcement cruisers on the road graph."""
+        self._enforcement = EnforcementManager(
+            self._world,
+            self._gps_graph,
+            surface_z=self._road_surface_z,
+            traffic_lights=self._traffic_light_system,
+            arterial_index=_ARTERIAL_INDEX,
+        )
+
+    def _is_on_arterial(self, x: float, y: float) -> bool:
+        """True when the taxi is near the arterial or highway asphalt."""
+        half_a = _ARTERIAL_WIDTH * 0.5 + _ON_ROAD_PAD
+        art = self._arterial_center
+        if abs(x - art) <= half_a or abs(y - art) <= half_a:
+            return True
+        return self._highway_centerline_dist(x, y) <= _HIGHWAY_WIDTH * 0.5 + _ON_ROAD_PAD
+
+    def _set_patrol_hud_text(self, text: str) -> None:
+        if text == self._patrol_hud_text:
+            return
+        self._patrol_hud_text = text
+        self._patrol_hud.setText(text)
+
+    def _set_pursuit_hud_text(self, text: str) -> None:
+        if text == self._pursuit_hud_text:
+            return
+        self._pursuit_hud_text = text
+        self._pursuit_hud.setText(text)
+
+    def _update_patrol_hud(self) -> None:
+        if not hasattr(self, "_enforcement"):
+            return
+        self._set_patrol_hud_text(
+            self._enforcement.patrol_level_text(self._cash)
+        )
+
+    def _update_pursuit_hud(self) -> None:
+        if not hasattr(self, "_enforcement"):
+            return
+        progress = self._enforcement.pursuit_progress
+        if progress is None:
+            self._pursuit_hud.hide()
+            self._set_pursuit_hud_text("")
+            return
+        filled = max(0, min(12, int(round(progress * 12))))
+        bar = "█" * filled + "░" * (12 - filled)
+        self._set_pursuit_hud_text(f"TICKET INCOMING...\n[{bar}]")
+        self._pursuit_hud.show()
+
+    def _flash_enforcement(self, message: str, duration: float = 1.6) -> None:
+        self._enforcement_flash_text = message
+        self._enforcement_flash.setText(message)
+        self._enforcement_flash_timer = duration
+        self._enforcement_flash.show()
+
+    def _handle_enforcement_events(self, events) -> None:
+        for event in events:
+            if event.cash_delta:
+                self._cash = max(0.0, self._cash + event.cash_delta)
+                self._update_score_hud()
+                if event.cash_delta > 0.0:
+                    self._maybe_update_high_score()
+            if event.message:
+                self._flash_enforcement(event.message)
+            if event.shake > 0.0:
+                self._camera_shake = max(self._camera_shake, event.shake)
 
     def _setup_clock_hud(self) -> None:
         self._clock_text = OnscreenText(
@@ -1403,6 +1604,29 @@ class CityApp(ShowBase):
         if hit_solid:
             self._car_speed *= 0.35
         self._player_car.setPos(x, y, self._road_surface_z)
+
+        # Traffic enforcement: scale patrols with earnings, pursue violations.
+        if hasattr(self, "_enforcement"):
+            player_state = PlayerDriveState(
+                x=x,
+                y=y,
+                speed=self._car_speed,
+                heading=self._player_car.getH(),
+                hit_solid=hit_solid,
+                on_arterial=self._is_on_arterial(x, y),
+            )
+            events = self._enforcement.update(dt, player_state, self._cash)
+            if events:
+                self._handle_enforcement_events(events)
+            self._update_patrol_hud()
+            self._update_pursuit_hud()
+        if self._enforcement_flash_timer > 0.0:
+            self._enforcement_flash_timer -= dt
+            if self._enforcement_flash_timer <= 0.0:
+                self._enforcement_flash.hide()
+        if self._camera_shake > 0.0:
+            self._camera_shake = max(0.0, self._camera_shake - dt)
+
         self._gps.update(self._player_car.getPos())
         self._tick_fare_timers(dt)
         self._update_fare_zones()
@@ -1421,6 +1645,13 @@ class CityApp(ShowBase):
         cx = car.getX() + math.sin(heading) * back
         cy = car.getY() - math.cos(heading) * back
         cz = car.getZ() + height
+        shake = getattr(self, "_camera_shake", 0.0)
+        if shake > 0.0:
+            # Brief punch when a ticket lands (or a trap triggers).
+            amp = shake * 0.35
+            cx += (random.random() - 0.5) * amp
+            cy += (random.random() - 0.5) * amp
+            cz += (random.random() - 0.5) * amp * 0.5
         self.camera.setPos(cx, cy, cz)
         look_x = car.getX() - math.sin(heading) * self._chase_look_ahead
         look_y = car.getY() + math.cos(heading) * self._chase_look_ahead

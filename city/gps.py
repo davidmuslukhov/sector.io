@@ -338,11 +338,49 @@ def snap_to_polyline(pos: Vec3, points: list[Vec3]) -> list[Vec3]:
     return out
 
 
-def find_path_astar(graph: RoadGraph, start_id: str, goal_id: str) -> list[str]:
-    """A* shortest path over the road graph. Returns node-id sequence.
+# One turn outweighs a long city detour so A* prefers few bends, then length.
+_TURN_PENALTY = 5000.0
+# Dot product below this (~32°) counts as a turn; soft highway arcs stay straight.
+_TURN_DOT_THRESHOLD = 0.85
 
-    Heuristic is Euclidean XY distance (admissible for undirected metric
-    edges). Empty list means no path / missing nodes.
+
+def _is_turn(prev_pos: Vec3, curr_pos: Vec3, next_pos: Vec3) -> bool:
+    """True when the heading change at ``curr_pos`` is a real corner, not a bend."""
+    ax = curr_pos.x - prev_pos.x
+    ay = curr_pos.y - prev_pos.y
+    bx = next_pos.x - curr_pos.x
+    by = next_pos.y - curr_pos.y
+    la = math.hypot(ax, ay)
+    lb = math.hypot(bx, by)
+    if la < 1e-6 or lb < 1e-6:
+        return False
+    dot = (ax * bx + ay * by) / (la * lb)
+    return dot < _TURN_DOT_THRESHOLD
+
+
+def _step_cost(
+    graph: RoadGraph,
+    prev_id: str | None,
+    current_id: str,
+    neighbor_id: str,
+    edge_cost: float,
+) -> float:
+    """Edge length plus a heavy penalty when ``current_id`` is a turning corner."""
+    cost = edge_cost
+    if prev_id is not None and _is_turn(
+        graph.nodes[prev_id], graph.nodes[current_id], graph.nodes[neighbor_id]
+    ):
+        cost += _TURN_PENALTY
+    return cost
+
+
+def find_path_astar(graph: RoadGraph, start_id: str, goal_id: str) -> list[str]:
+    """A* path that prefers fewer turns, then shorter distance.
+
+    Search state is ``(node, prev)`` so arrival heading is known when scoring
+    the next corner. Turn cost dominates length so grid routes favor long
+    straight runs (typically one bend) over stair-step zigzags. Empty list
+    means no path / missing nodes.
     """
     if start_id not in graph.nodes or goal_id not in graph.nodes:
         return []
@@ -350,36 +388,43 @@ def find_path_astar(graph: RoadGraph, start_id: str, goal_id: str) -> list[str]:
         return [start_id]
 
     goal_pos = graph.nodes[goal_id]
-
-    # (f_score, tie_breaker, node_id)
-    open_heap: list[tuple[float, int, str]] = []
+    # State: (node_id, prev_id). prev_id is None only at the start.
+    start_state = (start_id, None)
+    # (f_score, tie_breaker, node_id, prev_id)
+    open_heap: list[tuple[float, int, str, str | None]] = []
     tie = 0
-    g_score: dict[str, float] = {start_id: 0.0}
-    came_from: dict[str, str] = {}
-    closed: set[str] = set()
+    g_score: dict[tuple[str, str | None], float] = {start_state: 0.0}
+    came_from: dict[tuple[str, str | None], tuple[str, str | None]] = {}
+    closed: set[tuple[str, str | None]] = set()
 
     h0 = _xy_distance(graph.nodes[start_id], goal_pos)
-    heapq.heappush(open_heap, (h0, tie, start_id))
+    heapq.heappush(open_heap, (h0, tie, start_id, None))
 
     while open_heap:
-        _, _, current = heapq.heappop(open_heap)
-        if current in closed:
+        _, _, current, prev = heapq.heappop(open_heap)
+        state = (current, prev)
+        if state in closed:
             continue
         if current == goal_id:
-            return _reconstruct(came_from, current)
-        closed.add(current)
+            return _reconstruct_turn_aware(came_from, state)
+        closed.add(state)
 
         for neighbor, edge_cost in graph.neighbors(current):
-            if neighbor in closed:
+            if neighbor == prev:
                 continue
-            tentative = g_score[current] + edge_cost
-            if tentative >= g_score.get(neighbor, float("inf")):
+            nstate = (neighbor, current)
+            if nstate in closed:
                 continue
-            came_from[neighbor] = current
-            g_score[neighbor] = tentative
+            tentative = g_score[state] + _step_cost(
+                graph, prev, current, neighbor, edge_cost
+            )
+            if tentative >= g_score.get(nstate, float("inf")):
+                continue
+            came_from[nstate] = state
+            g_score[nstate] = tentative
             f = tentative + _xy_distance(graph.nodes[neighbor], goal_pos)
             tie += 1
-            heapq.heappush(open_heap, (f, tie, neighbor))
+            heapq.heappush(open_heap, (f, tie, neighbor, current))
 
     return []
 
@@ -387,35 +432,53 @@ def find_path_astar(graph: RoadGraph, start_id: str, goal_id: str) -> list[str]:
 def find_path_dijkstra(
     graph: RoadGraph, start_id: str, goal_id: str
 ) -> list[str]:
-    """Dijkstra fallback (A* with zero heuristic). Same return contract."""
+    """Dijkstra fallback with the same fewest-turns-then-shortest cost."""
     if start_id not in graph.nodes or goal_id not in graph.nodes:
         return []
     if start_id == goal_id:
         return [start_id]
 
-    open_heap: list[tuple[float, int, str]] = []
+    start_state = (start_id, None)
+    open_heap: list[tuple[float, int, str, str | None]] = []
     tie = 0
-    dist: dict[str, float] = {start_id: 0.0}
-    came_from: dict[str, str] = {}
-    heapq.heappush(open_heap, (0.0, tie, start_id))
+    dist: dict[tuple[str, str | None], float] = {start_state: 0.0}
+    came_from: dict[tuple[str, str | None], tuple[str, str | None]] = {}
+    heapq.heappush(open_heap, (0.0, tie, start_id, None))
 
     while open_heap:
-        d, _, current = heapq.heappop(open_heap)
+        d, _, current, prev = heapq.heappop(open_heap)
+        state = (current, prev)
         if current == goal_id:
-            return _reconstruct(came_from, current)
-        if d > dist.get(current, float("inf")):
+            return _reconstruct_turn_aware(came_from, state)
+        if d > dist.get(state, float("inf")):
             continue
         for neighbor, edge_cost in graph.neighbors(current):
-            nd = d + edge_cost
-            if nd < dist.get(neighbor, float("inf")):
-                dist[neighbor] = nd
-                came_from[neighbor] = current
+            if neighbor == prev:
+                continue
+            nstate = (neighbor, current)
+            nd = d + _step_cost(graph, prev, current, neighbor, edge_cost)
+            if nd < dist.get(nstate, float("inf")):
+                dist[nstate] = nd
+                came_from[nstate] = state
                 tie += 1
-                heapq.heappush(open_heap, (nd, tie, neighbor))
+                heapq.heappush(open_heap, (nd, tie, neighbor, current))
     return []
 
 
+def _reconstruct_turn_aware(
+    came_from: dict[tuple[str, str | None], tuple[str, str | None]],
+    state: tuple[str, str | None],
+) -> list[str]:
+    path = [state[0]]
+    while state in came_from:
+        state = came_from[state]
+        path.append(state[0])
+    path.reverse()
+    return path
+
+
 def _reconstruct(came_from: dict[str, str], current: str) -> list[str]:
+    """Legacy parent-map walk (kept for any call sites / demos)."""
     path = [current]
     while current in came_from:
         current = came_from[current]
