@@ -54,6 +54,7 @@ from city.timeofday import Atmosphere, TimeOfDay
 from city.traffic_lights import build_traffic_lights
 from city.trees import build_ambiance_trees
 from city.university import build_university, university_radius
+from city.weather import PrecipitationFX, WeatherCycle, apply_weather
 
 # Outer ring highway; city grid sits inside its inner edge.
 _HIGHWAY_WIDTH = 5.0
@@ -184,7 +185,9 @@ class CityApp(ShowBase):
         self._map_x = 0.0
         self._map_y = 0.0
         self._time_of_day = TimeOfDay(hour=10.0)
+        self._weather = WeatherCycle()
         self._last_clock_text = ""
+        self._last_weather_label = ""
         self._last_window_glow = -1.0
         self._last_headlight_boost = -1.0
         self._high_score = self._load_high_score()
@@ -208,6 +211,7 @@ class CityApp(ShowBase):
         self._spawn_npc_traffic()
         self._spawn_enforcement()
         self._build_lighting()
+        self._precip = PrecipitationFX(self.render)
         self._setup_camera()
         self._setup_minimap()
         self._setup_fps_counter()
@@ -221,6 +225,8 @@ class CityApp(ShowBase):
 
     def _show_title_screen(self) -> None:
         self.setBackgroundColor(1.0, 1.0, 1.0, 1)
+        if hasattr(self, "_precip"):
+            self._precip.set_mode(None, 0.0)
         if hasattr(self, "_clock_text"):
             self._clock_text.hide()
         if hasattr(self, "_gps_hud"):
@@ -325,7 +331,7 @@ class CityApp(ShowBase):
             self._enforcement.reset()
         self._dismiss_title()
         self._world.show()
-        self._apply_atmosphere(self._time_of_day.sample(), update_sky=True)
+        self._apply_current_atmosphere(update_sky=True)
         self._clock_text.show()
         self._bind_controls()
         self._roll_new_fare()
@@ -345,7 +351,7 @@ class CityApp(ShowBase):
             return
         self._map_mode = True
         self._dismiss_title()
-        self._apply_atmosphere(self._time_of_day.sample(), update_sky=True)
+        self._apply_current_atmosphere(update_sky=True)
         self._world.show()
         self._map_x = 0.0
         self._map_y = 0.0
@@ -1294,18 +1300,43 @@ class CityApp(ShowBase):
         )
         self._clock_text.hide()
         self._last_clock_text = "10:00"
+        self._last_weather_label = self._weather.label()
+        self._refresh_clock_hud()
+
+    def _refresh_clock_hud(self) -> None:
+        self._clock_text.setText(
+            f"{self._last_clock_text}  ·  {self._last_weather_label}"
+        )
+
+    def _current_atmosphere(self) -> Atmosphere:
+        return apply_weather(self._time_of_day.sample(), self._weather.look())
+
+    def _apply_current_atmosphere(self, *, update_sky: bool) -> None:
+        self._apply_atmosphere(self._current_atmosphere(), update_sky=update_sky)
+        self._sync_precipitation()
+
+    def _sync_precipitation(self) -> None:
+        kind, intensity = self._weather.precip_intensity()
+        if not self._playing:
+            self._precip.set_mode(None, 0.0)
+            return
+        self._precip.set_mode(kind, intensity)
 
     def _time_task(self, task):
         if not self._playing:
             return task.cont
         dt = min(self.clock.getDt(), 0.05)
         self._time_of_day.advance(dt)
-        atm = self._time_of_day.sample()
-        self._apply_atmosphere(atm, update_sky=True)
+        self._weather.advance(dt)
+        self._apply_current_atmosphere(update_sky=True)
         clock = self._time_of_day.clock_text()
-        if clock != self._last_clock_text:
+        weather = self._weather.label()
+        if clock != self._last_clock_text or weather != self._last_weather_label:
             self._last_clock_text = clock
-            self._clock_text.setText(clock)
+            self._last_weather_label = weather
+            self._refresh_clock_hud()
+        if hasattr(self, "_player_car"):
+            self._precip.update(dt, self._player_car.getPos())
         return task.cont
 
     def _apply_atmosphere(self, atm: Atmosphere, *, update_sky: bool) -> None:

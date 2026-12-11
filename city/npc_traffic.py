@@ -33,14 +33,22 @@ _DRIVE_LANE = -_LANE_OFFSET
 
 # Drive feel — accel / cornering / look-ahead.
 _ACCEL = 7.5
-_BRAKE = 16.0
-_COAST_BRAKE = 4.0
-_MAX_TURN_RATE = 95.0
-_LOOK_AHEAD = 5.5
+_BRAKE = 11.0
+_COAST_BRAKE = 3.5
+_GREEN_LAUNCH_ACCEL = 9.5
+_SPEED_FILTER_HZ = 3.5
+_MAX_STEER_RATE = 120.0  # deg/s
+_LOOK_AHEAD_TIME = 0.55
+_LOOK_AHEAD_MIN = 3.5
+_LOOK_AHEAD_MAX = 9.0
 _CORNER_LOOK = 14.0
 _CORNER_SPEED_MIN = 4.2
 _CORNER_DOT_FULL = 0.98
 _CORNER_DOT_SHARP = 0.15
+_FILLET_RADIUS = 3.5
+_FILLET_SAMPLES = 7
+_LATERAL_REJOIN = 1.2
+_LATERAL_PULL = 0.35  # fraction of error blended when rejoining
 
 # Car-following (time headway + closing penalty).
 _FOLLOW_MIN_GAP = 2.0
@@ -51,7 +59,6 @@ _PLAYER_FOLLOW_LATERAL = 1.35
 _FOLLOW_HEADING_TOL = 50.0  # ignore oncoming / cross traffic as "leaders"
 _JUNCTION_CLEAR_SPEED = 9.0  # don't crawl through the box
 _CONFLICT_HOLD_DIST = 7.5  # wait before entering if cross-traffic is inside
-_GREEN_LAUNCH_ACCEL = 14.0
 # Road-type cruise bases (scaled by each car's personality).
 _CRUISE_LOCAL = 10.0
 _CRUISE_ARTERIAL = 13.0
@@ -66,9 +73,6 @@ _TAIL_IDLE_EMIT = (0.18, 0.02, 0.01)
 _INDICATOR_ON = (0.95, 0.55, 0.05)
 _INDICATOR_OFF = (0.04, 0.02, 0.0)
 
-_HEADING_BLEND_HZ = 10.0
-_FWD_SMOOTH_HZ = 8.0
-
 
 @dataclass
 class NpcCar:
@@ -77,6 +81,7 @@ class NpcCar:
     cruise_speed: float
     lane: float
     speed: float = 0.0
+    speed_cmd: float = 0.0
     heading: float = 0.0
     fwd_x: float = 0.0
     fwd_y: float = 1.0
@@ -127,11 +132,13 @@ class NpcTraffic:
             mesh = make_npc_car(self._root, colour=colour)
             personality = self._rng.uniform(0.88, 1.12)
             cruise = _CRUISE_LOCAL * personality
+            speed0 = cruise * self._rng.uniform(0.5, 0.8)
             car = NpcCar(
                 node=mesh,
                 personality=personality,
                 cruise_speed=cruise,
-                speed=cruise * self._rng.uniform(0.5, 0.8),
+                speed=speed0,
+                speed_cmd=speed0,
                 lane=_DRIVE_LANE,
                 needs_replan=True,
                 taillight_mat=mesh.getPythonTag("taillight_material"),
@@ -140,7 +147,7 @@ class NpcTraffic:
             )
             self.cars.append(car)
             self._assign_route(car)
-            self._place(car, snap_heading=True)
+            self._snap_to_path(car)
             self._refresh_cruise(car)
             self._apply_lights(car, braking=False, signal_side=0, dt=0.0)
 
@@ -185,9 +192,10 @@ class NpcTraffic:
                     replans += 1
                     if not car.needs_replan and len(car.path) >= 2:
                         self._refresh_cruise(car)
-                        self._place(car, snap_heading=False, dt=dt)
+                        self._snap_to_path(car)
                 else:
                     car.speed = max(0.0, car.speed - _BRAKE * dt)
+                    car.speed_cmd = car.speed
                     car.braking = True
                     self._apply_lights(car, braking=True, signal_side=0, dt=dt)
                 continue
@@ -243,21 +251,10 @@ class NpcTraffic:
         if len(node_path) < 2:
             car.needs_replan = True
             return
-        points = [Vec3(self._graph.nodes[nid]) for nid in node_path]
-        car.path = points
         car.path_nodes = node_path
-        car.seg_i = 0
-        car.dist = 0.0
-        if len(points) >= 2:
-            px, py = car.node.getX(), car.node.getY()
-            a, b = points[0], points[1]
-            abx, aby = b.x - a.x, b.y - a.y
-            ab_len2 = abx * abx + aby * aby
-            if ab_len2 > 1e-6:
-                ab_len = math.sqrt(ab_len2)
-                t = ((px - a.x) * abx + (py - a.y) * aby) / ab_len2
-                car.dist = max(0.0, min(ab_len * 0.95, t * ab_len))
         car.lane = _DRIVE_LANE
+        self._rebuild_drive_path(car)
+        self._project_progress(car, car.node.getX(), car.node.getY())
         car.needs_replan = False
 
     def _extend_route(self, car: NpcCar) -> bool:
@@ -271,11 +268,26 @@ class NpcTraffic:
         node_path = find_path_astar(self._graph, start_id, goal_id)
         if len(node_path) < 2:
             return False
-        # First node duplicates the current end.
+        s = self._arc_length_progress(car)
         for nid in node_path[1:]:
             car.path_nodes.append(nid)
-            car.path.append(Vec3(self._graph.nodes[nid]))
+        self._rebuild_drive_path(car)
+        self._set_arc_progress(car, s)
         return True
+
+    def _rebuild_drive_path(self, car: NpcCar) -> None:
+        """Centerline from graph nodes → fillet corners → bake lane offset."""
+        if len(car.path_nodes) < 2:
+            car.path = []
+            car.seg_i = 0
+            car.dist = 0.0
+            return
+        centerline = [Vec3(self._graph.nodes[nid]) for nid in car.path_nodes]
+        filleted = _fillet_path(centerline, _FILLET_RADIUS, _FILLET_SAMPLES)
+        car.path = _offset_polyline(filleted, car.lane)
+        if car.seg_i >= max(0, len(car.path) - 1):
+            car.seg_i = max(0, len(car.path) - 2)
+            car.dist = 0.0
 
     def _pick_goal(self, start_id: str) -> str | None:
         start = self._graph.nodes[start_id]
@@ -318,18 +330,23 @@ class NpcTraffic:
         if in_box is None and self._conflict_hold(car, poses, index):
             target = 0.0
 
+        # Soft desired-speed filter so lights / follow don't slam the throttle.
+        blend = 1.0 - math.exp(-_SPEED_FILTER_HZ * dt)
+        car.speed_cmd += (target - car.speed_cmd) * blend
+        cmd = car.speed_cmd
+
         prev_speed = car.speed
-        if car.speed < target:
-            # Punchier launch when a queue gets a green / gap opens.
+        if car.speed < cmd:
             accel = _ACCEL
-            if target >= car.cruise_speed * 0.55 and car.speed < 3.0:
+            if cmd >= car.cruise_speed * 0.55 and car.speed < 3.0:
                 accel = _GREEN_LAUNCH_ACCEL
-            car.speed = min(target, car.speed + accel * dt)
+            car.speed = min(cmd, car.speed + accel * dt)
             car.braking = False
-        elif car.speed > target:
-            brake = _BRAKE if target < car.speed - 0.8 else _COAST_BRAKE
-            car.speed = max(target, car.speed - brake * dt)
-            car.braking = car.speed < prev_speed - 0.05 or target < prev_speed - 1.0
+        elif car.speed > cmd:
+            gap = car.speed - cmd
+            brake = _COAST_BRAKE if gap < 1.2 else _BRAKE
+            car.speed = max(cmd, car.speed - brake * dt)
+            car.braking = car.speed < prev_speed - 0.05 or cmd < prev_speed - 1.0
         else:
             car.braking = False
 
@@ -337,11 +354,10 @@ class NpcTraffic:
         car.signal_side = signal_side
         car.blink_t += dt
 
-        self._advance(car, car.speed * dt)
+        self._integrate_bicycle(car, dt)
         if car.needs_replan:
             self._apply_lights(car, braking=True, signal_side=0, dt=dt)
             return
-        self._place(car, snap_heading=False, dt=dt)
         self._apply_lights(car, braking=car.braking, signal_side=signal_side, dt=dt)
 
     def _refresh_cruise(self, car: NpcCar) -> None:
@@ -356,11 +372,19 @@ class NpcTraffic:
     def _road_kind(self, car: NpcCar) -> str:
         if not car.path_nodes:
             return "local"
-        i = min(max(car.seg_i, 0), len(car.path_nodes) - 1)
-        nid = car.path_nodes[i]
-        if nid.startswith("hwy"):
+        px = car.node.getX()
+        py = car.node.getY()
+        best_nid = car.path_nodes[0]
+        best_d = 1e30
+        for nid in car.path_nodes:
+            n = self._graph.nodes[nid]
+            d = (n.x - px) * (n.x - px) + (n.y - py) * (n.y - py)
+            if d < best_d:
+                best_d = d
+                best_nid = nid
+        if best_nid.startswith("hwy"):
             return "highway"
-        parsed = _parse_grid_indices(nid)
+        parsed = _parse_grid_indices(best_nid)
         if parsed is not None:
             iy, ix = parsed
             if iy == self._arterial_index or ix == self._arterial_index:
@@ -419,35 +443,18 @@ class NpcTraffic:
         return False
 
     def _corner_speed_cap(self, car: NpcCar) -> float:
-        """Slow before bends by scanning look-ahead curvature along the route."""
+        """Slow before bends using chord direction change along the filleted path."""
+        d0 = self._path_dir_at(car, 0.0)
+        if d0 is None:
+            return car.cruise_speed
         worst_dot = 1.0
-        traveled = 0.0
-        i = car.seg_i
-        dist = car.dist
-        prev_dx: float | None = None
-        prev_dy: float | None = None
-
-        while i < len(car.path) - 1 and traveled < _CORNER_LOOK:
-            a = car.path[i]
-            b = car.path[i + 1]
-            dx = b.x - a.x
-            dy = b.y - a.y
-            seg_len = math.hypot(dx, dy)
-            if seg_len < 1e-4:
-                i += 1
-                dist = 0.0
-                continue
-            if prev_dx is not None:
-                inv = 1.0 / (seg_len * math.hypot(prev_dx, prev_dy) + 1e-9)
-                corner_dist = max(0.0, traveled)
-                weight = 1.0 - 0.45 * (corner_dist / _CORNER_LOOK)
-                dot = (prev_dx * dx + prev_dy * dy) * inv
-                worst_dot = min(worst_dot, 1.0 - (1.0 - dot) * weight)
-            prev_dx, prev_dy = dx, dy
-            left = seg_len - dist
-            traveled += left
-            i += 1
-            dist = 0.0
+        for ahead in (4.0, 7.0, 10.0, _CORNER_LOOK):
+            d1 = self._path_dir_at(car, ahead)
+            if d1 is None:
+                break
+            dot = max(-1.0, min(1.0, d0[0] * d1[0] + d0[1] * d1[1]))
+            weight = 1.0 - 0.35 * (ahead / _CORNER_LOOK)
+            worst_dot = min(worst_dot, 1.0 - (1.0 - dot) * weight)
 
         if worst_dot >= _CORNER_DOT_FULL:
             return car.cruise_speed
@@ -561,39 +568,89 @@ class NpcTraffic:
         return best
 
     def _upcoming_turn_side(self, car: NpcCar) -> int:
-        """-1 / +1 when a corner is coming up within indicator range."""
-        traveled = 0.0
-        i = car.seg_i
-        dist = car.dist
-        prev_dx: float | None = None
-        prev_dy: float | None = None
-        while i < len(car.path) - 1 and traveled < _INDICATOR_LOOK:
-            a = car.path[i]
-            b = car.path[i + 1]
-            dx = b.x - a.x
-            dy = b.y - a.y
-            seg_len = math.hypot(dx, dy)
-            if seg_len < 1e-4:
-                i += 1
-                dist = 0.0
-                continue
-            if prev_dx is not None:
-                inv = 1.0 / (seg_len * math.hypot(prev_dx, prev_dy) + 1e-9)
-                dot = (prev_dx * dx + prev_dy * dy) * inv
-                if dot < _INDICATOR_DOT:
-                    # Cross product sign: + = left turn in XY with Y-forward feel.
-                    cross = prev_dx * dy - prev_dy * dx
-                    return -1 if cross > 0.0 else 1
-            prev_dx, prev_dy = dx, dy
-            left = seg_len - dist
-            traveled += left
-            i += 1
-            dist = 0.0
-        return 0
+        """-1 / +1 when path heading changes within indicator range."""
+        d0 = self._path_dir_at(car, 0.0)
+        d1 = self._path_dir_at(car, _INDICATOR_LOOK)
+        if d0 is None or d1 is None:
+            return 0
+        dot = d0[0] * d1[0] + d0[1] * d1[1]
+        if dot >= _INDICATOR_DOT:
+            return 0
+        cross = d0[0] * d1[1] - d0[1] * d1[0]
+        return -1 if cross > 0.0 else 1
 
     # ------------------------------------------------------------------
     # Motion / placement
     # ------------------------------------------------------------------
+
+    def _snap_to_path(self, car: NpcCar) -> None:
+        """Teleport onto the drive path (spawn / fresh route)."""
+        if len(car.path) < 2:
+            return
+        cx, cy, fx, fy = self._path_pose(car)
+        car.fwd_x, car.fwd_y = fx, fy
+        car.heading = math.degrees(math.atan2(-fx, fy))
+        car.node.setPos(cx, cy, self._surface_z)
+        car.node.setH(car.heading)
+
+    def _integrate_bicycle(self, car: NpcCar, dt: float) -> None:
+        """Pure-pursuit steering + bicycle integration along the offset path."""
+        if len(car.path) < 2:
+            return
+
+        look_ahead = max(
+            _LOOK_AHEAD_MIN,
+            min(_LOOK_AHEAD_MAX, max(car.speed, 1.0) * _LOOK_AHEAD_TIME),
+        )
+        look = self._sample_path_point(car, look_ahead)
+        if look is None:
+            return
+
+        px = car.node.getX()
+        py = car.node.getY()
+        dx = look.x - px
+        dy = look.y - py
+        ld2 = dx * dx + dy * dy
+        if ld2 > 1e-8:
+            desired = math.degrees(math.atan2(-dx, dy))
+            alpha = math.radians(_angle_delta(car.heading, desired))
+            curvature = 2.0 * math.sin(alpha) / math.sqrt(ld2)
+        else:
+            curvature = 0.0
+
+        yaw_rate = math.degrees(car.speed * curvature)
+        yaw_rate = max(-_MAX_STEER_RATE, min(_MAX_STEER_RATE, yaw_rate))
+        car.heading = (car.heading + yaw_rate * dt) % 360.0
+
+        hx = -math.sin(math.radians(car.heading))
+        hy = math.cos(math.radians(car.heading))
+        car.fwd_x, car.fwd_y = hx, hy
+
+        travel = car.speed * dt
+        nx = px + hx * travel
+        ny = py + hy * travel
+
+        path_x, path_y, _sfx, _sfy = self._path_pose(car)
+        ex = path_x - nx
+        ey = path_y - ny
+        err = math.hypot(ex, ey)
+        if err > _LATERAL_REJOIN:
+            pull = (1.0 - math.exp(-3.0 * dt)) * _LATERAL_PULL
+            nx += ex * pull
+            ny += ey * pull
+            self._project_progress(car, nx, ny)
+        else:
+            self._advance(car, travel)
+
+        car.node.setPos(nx, ny, self._surface_z)
+        car.node.setH(car.heading)
+
+        if car.seg_i >= len(car.path) - 1:
+            car.needs_replan = True
+            end = car.path[-1]
+            car.node.setPos(end.x, end.y, self._surface_z)
+            car.speed = max(0.0, car.speed * 0.35)
+            car.speed_cmd = car.speed
 
     def _advance(self, car: NpcCar, travel: float) -> None:
         remaining = travel
@@ -613,13 +670,75 @@ class NpcTraffic:
                 remaining -= left
                 car.seg_i += 1
                 car.dist = 0.0
-        if car.seg_i >= len(car.path) - 1:
-            car.needs_replan = True
-            end = car.path[-1]
-            nx = -car.fwd_y * car.lane
-            ny = car.fwd_x * car.lane
-            car.node.setPos(end.x + nx, end.y + ny, self._surface_z)
-            car.speed = max(0.0, car.speed * 0.35)
+
+    def _arc_length_progress(self, car: NpcCar) -> float:
+        if len(car.path) < 2:
+            return 0.0
+        s = 0.0
+        for i in range(min(car.seg_i, len(car.path) - 1)):
+            a = car.path[i]
+            b = car.path[i + 1]
+            s += math.hypot(b.x - a.x, b.y - a.y)
+        return s + car.dist
+
+    def _set_arc_progress(self, car: NpcCar, s: float) -> None:
+        if len(car.path) < 2:
+            car.seg_i = 0
+            car.dist = 0.0
+            return
+        remaining = max(0.0, s)
+        car.seg_i = 0
+        car.dist = 0.0
+        while car.seg_i < len(car.path) - 1:
+            a = car.path[car.seg_i]
+            b = car.path[car.seg_i + 1]
+            seg_len = math.hypot(b.x - a.x, b.y - a.y)
+            if seg_len < 1e-4:
+                car.seg_i += 1
+                continue
+            if remaining <= seg_len:
+                car.dist = remaining
+                return
+            remaining -= seg_len
+            car.seg_i += 1
+        car.seg_i = len(car.path) - 2
+        last_a = car.path[car.seg_i]
+        last_b = car.path[car.seg_i + 1]
+        car.dist = math.hypot(last_b.x - last_a.x, last_b.y - last_a.y)
+
+    def _project_progress(self, car: NpcCar, x: float, y: float) -> None:
+        """Snap path cursor to the nearest point on the drive polyline near the car."""
+        if len(car.path) < 2:
+            return
+        best_i = 0
+        best_dist = 0.0
+        best_d2 = 1e30
+        # Search a window around the current segment first, then fall back to full path.
+        start = max(0, car.seg_i - 4)
+        end = min(len(car.path) - 1, car.seg_i + 12)
+        ranges = ((start, end), (0, len(car.path) - 1))
+        for lo, hi in ranges:
+            for i in range(lo, hi):
+                a = car.path[i]
+                b = car.path[i + 1]
+                abx = b.x - a.x
+                aby = b.y - a.y
+                ab_len2 = abx * abx + aby * aby
+                if ab_len2 < 1e-8:
+                    continue
+                t = ((x - a.x) * abx + (y - a.y) * aby) / ab_len2
+                t = max(0.0, min(1.0, t))
+                px = a.x + abx * t
+                py = a.y + aby * t
+                d2 = (px - x) * (px - x) + (py - y) * (py - y)
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_i = i
+                    best_dist = t * math.sqrt(ab_len2)
+            if best_d2 < _LATERAL_REJOIN * _LATERAL_REJOIN * 4.0:
+                break
+        car.seg_i = best_i
+        car.dist = best_dist
 
     def _sample_path_point(self, car: NpcCar, ahead: float) -> Vec3 | None:
         """Point ``ahead`` metres further along the route from the car's progress."""
@@ -641,8 +760,8 @@ class NpcTraffic:
             i += 1
         return Vec3(car.path[-1])
 
-    def _centerline_pose(self, car: NpcCar) -> tuple[float, float, float, float]:
-        """Return ``(x, y, seg_dx, seg_dy)`` on the current segment centerline."""
+    def _path_pose(self, car: NpcCar) -> tuple[float, float, float, float]:
+        """Return ``(x, y, fx, fy)`` on the current drive-path segment."""
         if len(car.path) < 2:
             return car.node.getX(), car.node.getY(), car.fwd_x, car.fwd_y
         i = min(car.seg_i, len(car.path) - 2)
@@ -656,50 +775,28 @@ class NpcTraffic:
         t = max(0.0, min(1.0, car.dist / seg_len))
         return a.x + dx * t, a.y + dy * t, dx / seg_len, dy / seg_len
 
-    def _place(
-        self,
-        car: NpcCar,
-        *,
-        snap_heading: bool,
-        dt: float = 1.0 / 30.0,
-    ) -> None:
+    def _path_dir_at(self, car: NpcCar, ahead: float) -> tuple[float, float] | None:
         if len(car.path) < 2:
-            return
-        cx, cy, seg_fx, seg_fy = self._centerline_pose(car)
-
-        look = self._sample_path_point(car, _LOOK_AHEAD)
-        if look is not None:
-            ldx = look.x - cx
-            ldy = look.y - cy
-            if ldx * ldx + ldy * ldy > 1e-6:
-                desired = math.degrees(math.atan2(-ldx, ldy))
-            else:
-                desired = math.degrees(math.atan2(-seg_fx, seg_fy))
-        else:
-            desired = math.degrees(math.atan2(-seg_fx, seg_fy))
-
-        if snap_heading:
-            car.heading = desired
-            car.fwd_x, car.fwd_y = seg_fx, seg_fy
-        else:
-            car.heading = _turn_toward(car.heading, desired, _MAX_TURN_RATE * dt)
-            blend = 1.0 - math.exp(-_HEADING_BLEND_HZ * dt)
-            car.heading = _lerp_angle(car.heading, desired, blend * 0.35)
-
-            fwd_blend = 1.0 - math.exp(-_FWD_SMOOTH_HZ * dt)
-            car.fwd_x += (seg_fx - car.fwd_x) * fwd_blend
-            car.fwd_y += (seg_fy - car.fwd_y) * fwd_blend
-            fl = math.hypot(car.fwd_x, car.fwd_y)
-            if fl > 1e-6:
-                car.fwd_x /= fl
-                car.fwd_y /= fl
-            else:
-                car.fwd_x, car.fwd_y = seg_fx, seg_fy
-
-        px = cx + (-car.fwd_y) * car.lane
-        py = cy + (car.fwd_x) * car.lane
-        car.node.setPos(px, py, self._surface_z)
-        car.node.setH(car.heading)
+            return None
+        i = car.seg_i
+        dist = car.dist + ahead
+        while i < len(car.path) - 1:
+            a = car.path[i]
+            b = car.path[i + 1]
+            seg_len = math.hypot(b.x - a.x, b.y - a.y)
+            if seg_len < 1e-4:
+                i += 1
+                continue
+            if dist <= seg_len:
+                return (b.x - a.x) / seg_len, (b.y - a.y) / seg_len
+            dist -= seg_len
+            i += 1
+        a = car.path[-2]
+        b = car.path[-1]
+        seg_len = math.hypot(b.x - a.x, b.y - a.y)
+        if seg_len < 1e-4:
+            return car.fwd_x, car.fwd_y
+        return (b.x - a.x) / seg_len, (b.y - a.y) / seg_len
 
     def _apply_lights(
         self,
@@ -724,6 +821,122 @@ class NpcTraffic:
             car.indicator_right_mat.setEmission((*emit, 1))
 
 
+def _fillet_path(
+    points: list[Vec3],
+    radius: float,
+    samples: int,
+) -> list[Vec3]:
+    """Replace sharp polyline corners with circular arcs."""
+    if len(points) < 3:
+        return [Vec3(p) for p in points]
+
+    out: list[Vec3] = [Vec3(points[0])]
+    for i in range(1, len(points) - 1):
+        a = points[i - 1]
+        b = points[i]
+        c = points[i + 1]
+        d_in = (b.x - a.x, b.y - a.y)
+        d_out = (c.x - b.x, c.y - b.y)
+        len_in = math.hypot(d_in[0], d_in[1])
+        len_out = math.hypot(d_out[0], d_out[1])
+        if len_in < 1e-4 or len_out < 1e-4:
+            out.append(Vec3(b))
+            continue
+        u_in = (d_in[0] / len_in, d_in[1] / len_in)
+        u_out = (d_out[0] / len_out, d_out[1] / len_out)
+        dot = max(-1.0, min(1.0, u_in[0] * u_out[0] + u_in[1] * u_out[1]))
+        if dot > 0.998:
+            out.append(Vec3(b))
+            continue
+        ang = math.acos(dot)
+        half = ang * 0.5
+        if half < 1e-3:
+            out.append(Vec3(b))
+            continue
+        tan_half = math.tan(half)
+        if abs(tan_half) < 1e-6:
+            out.append(Vec3(b))
+            continue
+        dist = radius / tan_half
+        max_dist = min(len_in, len_out) * 0.45
+        if dist > max_dist:
+            dist = max_dist
+            r = dist * tan_half
+        else:
+            r = radius
+        if r < 0.05:
+            out.append(Vec3(b))
+            continue
+
+        t1 = (b.x - u_in[0] * dist, b.y - u_in[1] * dist)
+        t2 = (b.x + u_out[0] * dist, b.y + u_out[1] * dist)
+        cross = u_in[0] * u_out[1] - u_in[1] * u_out[0]
+        if cross >= 0.0:
+            n_in = (-u_in[1], u_in[0])
+        else:
+            n_in = (u_in[1], -u_in[0])
+        cx = t1[0] + n_in[0] * r
+        cy = t1[1] + n_in[1] * r
+
+        a1 = math.atan2(t1[1] - cy, t1[0] - cx)
+        a2 = math.atan2(t2[1] - cy, t2[0] - cx)
+        if cross >= 0.0:
+            while a2 < a1:
+                a2 += math.tau
+        else:
+            while a2 > a1:
+                a2 -= math.tau
+
+        if math.hypot(out[-1].x - t1[0], out[-1].y - t1[1]) > 1e-3:
+            out.append(Vec3(t1[0], t1[1], b.z))
+        for s in range(1, samples):
+            t = s / float(samples)
+            ang_i = a1 + (a2 - a1) * t
+            out.append(
+                Vec3(cx + r * math.cos(ang_i), cy + r * math.sin(ang_i), b.z)
+            )
+        out.append(Vec3(t2[0], t2[1], b.z))
+
+    out.append(Vec3(points[-1]))
+    return out
+
+
+def _offset_polyline(points: list[Vec3], lane: float) -> list[Vec3]:
+    """Bake a constant lane offset using averaged path normals."""
+    n = len(points)
+    if n < 2 or abs(lane) < 1e-9:
+        return [Vec3(p) for p in points]
+
+    out: list[Vec3] = []
+    for i in range(n):
+        if i == 0:
+            dx = points[1].x - points[0].x
+            dy = points[1].y - points[0].y
+        elif i == n - 1:
+            dx = points[i].x - points[i - 1].x
+            dy = points[i].y - points[i - 1].y
+        else:
+            dx1 = points[i].x - points[i - 1].x
+            dy1 = points[i].y - points[i - 1].y
+            dx2 = points[i + 1].x - points[i].x
+            dy2 = points[i + 1].y - points[i].y
+            l1 = math.hypot(dx1, dy1) or 1.0
+            l2 = math.hypot(dx2, dy2) or 1.0
+            dx = dx1 / l1 + dx2 / l2
+            dy = dy1 / l1 + dy2 / l2
+        length = math.hypot(dx, dy)
+        if length < 1e-8:
+            nx, ny = 0.0, 0.0
+        else:
+            # Left normal of travel; negative lane → right-hand traffic.
+            nx = -dy / length
+            ny = dx / length
+        out.append(
+            Vec3(points[i].x + nx * lane, points[i].y + ny * lane, points[i].z)
+        )
+    return out
+
+
 def _parse_grid_indices(node_id: str) -> tuple[int, int] | None:
     if not node_id.startswith("r") or "c" not in node_id:
         return None
@@ -743,14 +956,3 @@ def _heading_axis(heading_deg: float) -> str:
 
 def _angle_delta(from_deg: float, to_deg: float) -> float:
     return (to_deg - from_deg + 180.0) % 360.0 - 180.0
-
-
-def _turn_toward(current: float, desired: float, max_step: float) -> float:
-    delta = _angle_delta(current, desired)
-    if abs(delta) <= max_step:
-        return current + delta
-    return current + math.copysign(max_step, delta)
-
-
-def _lerp_angle(a: float, b: float, t: float) -> float:
-    return a + _angle_delta(a, b) * max(0.0, min(1.0, t))
