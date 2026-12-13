@@ -55,6 +55,7 @@ def build_townhouses(
     surface_z: float,
     downtown_blocks: int = 8,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> NodePath:
     """Fill every lawn cell outside the centred downtown square with townhouses."""
     n_cells = len(road_centers) - 1
@@ -76,7 +77,17 @@ def build_townhouses(
             y0 = road_centers[by] + half_w(by)
             y1 = road_centers[by + 1] - half_w(by + 1)
             block = root.attachNewNode(f"th-{bx}-{by}")
-            _fill_block(block, rng, x0, x1, y0, y1, surface_z, colliders=colliders)
+            _fill_block(
+                block,
+                rng,
+                x0,
+                x1,
+                y0,
+                y1,
+                surface_z,
+                colliders=colliders,
+                loot_sites=loot_sites,
+            )
             block.flattenStrong()
     return root
 
@@ -91,6 +102,7 @@ def _fill_block(
     surface_z: float,
     *,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     inset = 0.7
     x0 += inset
@@ -103,9 +115,29 @@ def _fill_block(
         return
 
     if width >= depth:
-        _row_along_x(parent, rng, x0, x1, y0, y1, surface_z, colliders=colliders)
+        _row_along_x(
+            parent,
+            rng,
+            x0,
+            x1,
+            y0,
+            y1,
+            surface_z,
+            colliders=colliders,
+            loot_sites=loot_sites,
+        )
     else:
-        _row_along_y(parent, rng, x0, x1, y0, y1, surface_z, colliders=colliders)
+        _row_along_y(
+            parent,
+            rng,
+            x0,
+            x1,
+            y0,
+            y1,
+            surface_z,
+            colliders=colliders,
+            loot_sites=loot_sites,
+        )
 
 
 def _row_along_x(
@@ -118,6 +150,7 @@ def _row_along_x(
     surface_z: float,
     *,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     depth = y1 - y0
     house_d = quantize_size(min(depth * rng.choice((0.55, 0.62, 0.7)), 5.8))
@@ -148,6 +181,7 @@ def _row_along_x(
             face_y=True,
             front_sign=front_sign,
             colliders=colliders,
+            loot_sites=loot_sites,
         )
         x += w + gap
         if rng.random() < 0.1:
@@ -164,6 +198,7 @@ def _row_along_y(
     surface_z: float,
     *,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     width = x1 - x0
     house_d = quantize_size(min(width * rng.choice((0.55, 0.62, 0.7)), 5.8))
@@ -194,6 +229,7 @@ def _row_along_y(
             face_y=False,
             front_sign=front_sign,
             colliders=colliders,
+            loot_sites=loot_sites,
         )
         y += w + gap
         if rng.random() < 0.1:
@@ -212,6 +248,7 @@ def _townhouse(
     face_y: bool,
     front_sign: float,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     sx = quantize_size(x1 - x0)
     sy = quantize_size(y1 - y0)
@@ -233,6 +270,8 @@ def _townhouse(
     base.setMaterial(basement_mat, 1)
     if colliders is not None:
         colliders.add_box(cx, cy, sx + 0.1, sy + 0.1)
+    if loot_sites is not None:
+        loot_sites.append((cx, cy, sx + 0.1, sy + 0.1))
 
     main_h = quantize_size(body_h - _BASEMENT_H)
     body = box_instance(parent, sx, sy, main_h, bottom=False)

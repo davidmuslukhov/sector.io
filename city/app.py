@@ -13,6 +13,8 @@ from panda3d.core import (
     DirectionalLight,
     Filename,
     Fog,
+    ModifierButtons,
+    NodePath,
     TextNode,
     Vec3,
 )
@@ -20,7 +22,13 @@ from direct.gui.DirectGui import DirectButton, DirectFrame, DirectLabel
 from direct.gui.OnscreenText import OnscreenText
 from direct.showbase.ShowBase import ShowBase
 
-from city.airport import airport_footprint, airport_north_extent, build_airport
+from city.airport import (
+    airport_footprint,
+    airport_north_extent,
+    build_airport,
+    plane_near,
+    resolve_against_plane,
+)
 from city.car import make_player_car
 from city.collision import CollisionWorld
 from city.downtown import build_downtown
@@ -44,10 +52,24 @@ from city.gps import (
     find_path_astar,
     make_graph_from_centers,
 )
+from city.loot import LootManager
 from city.materials import building_material, highway_material, lawn_material, road_material
 from city.mesh import box_instance, ring_sector_instance
 from city.minimap import MiniMap
 from city.npc_traffic import NpcTraffic
+from city.parked_cars import (
+    ParkedCar,
+    build_parked_cars,
+    nearest_parked_car,
+    resolve_against_parked,
+)
+from city.passenger import PassengerActor
+from city.player import (
+    make_player_pedestrian,
+    reset_player_anim,
+    set_parachute_visible,
+    update_player_anim,
+)
 from city.residential import build_townhouses
 from city.suburb import _OUTER_LOT_DEPTH, build_spur_housing
 from city.timeofday import Atmosphere, TimeOfDay
@@ -120,6 +142,9 @@ _THICKNESS = 0.16
 _ROAD_Z = 0.0
 _ROAD_THICKNESS = 0.1
 _CAMERA_FAR = 10000.0
+# Uniform city scale (geometry under ``_world``). Chase distance stays in
+# render units so the scaled scene reads ~1.5× larger on screen.
+_WORLD_SCALE = 1.5
 
 # Arcade-style WASD drive feel.
 _CAR_MAX_SPEED = 24.0
@@ -140,6 +165,54 @@ _CAR_COLLIDE_STEP = 0.35
 _CAR_OFFROAD_SPEED_SCALE = 0.5
 _ON_ROAD_PAD = 0.22
 
+# Free Roam on-foot feel.
+_WALK_SPEED = 5.2
+_SPRINT_SPEED = 9.0
+_WALK_TURN_RATE = 240.0
+_PED_COLLIDE_RADIUS = 0.22
+_PED_BOUNDS_PAD = 1.2
+_JUMP_SPEED = 7.2
+_JUMP_GRAVITY = 22.0
+
+# Free Roam airplane (arcade flight).
+_PLANE_MAX_SPEED = 48.0
+_PLANE_REVERSE_SPEED = 8.0
+_PLANE_ACCEL = 12.0
+_PLANE_BRAKE = 16.0
+_PLANE_COAST = 3.5
+_PLANE_TURN_RATE = 60.0
+_PLANE_PITCH_RATE = 48.0
+_PLANE_MAX_PITCH = 32.0
+_PLANE_TAKEOFF_SPEED = 12.0
+_PLANE_CLIMB_GAIN = 0.55
+_PLANE_SINK = 11.0
+_PLANE_COLLIDE_RADIUS = 2.4
+_PLANE_BOUNDS_PAD = 4.0
+_PLANE_MAX_ALTITUDE = 90.0
+_PLANE_BAILOUT_ALT = 0.35
+
+# Midair bailout parachute glide.
+_PARA_DESCENT = 5.2
+_PARA_GLIDE_SPEED = 8.5
+_PARA_TURN_RATE = 140.0
+
+# Chase / orbit camera (mouse drag yaw+pitch, wheel zoom).
+_CHASE_PITCH_MIN = 6.0
+_CHASE_PITCH_MAX = 78.0
+_CHASE_DIST_MIN = 1.2
+_CHASE_DIST_MAX = 22.0
+_CHASE_CAR_DISTANCE = 3.4
+_CHASE_CAR_PITCH = 24.0
+_CHASE_PED_DISTANCE = 2.8
+_CHASE_PED_PITCH = 28.0
+_CHASE_PLANE_DISTANCE = 9.5
+_CHASE_PLANE_PITCH = 20.0
+_CHASE_PARA_DISTANCE = 7.0
+_CHASE_PARA_PITCH = 42.0
+_CHASE_PARA_PITCH_MIN = 8.0
+_CHASE_PARA_PITCH_MAX = 85.0
+_CHASE_PARA_DIST_MAX = 28.0
+
 # Bird's-eye map view.
 _MAP_HEIGHT = 280.0
 _MAP_PAN_SPEED = 70.0
@@ -152,6 +225,8 @@ _FARE_ZONE_RADIUS = 5.0
 _FARE_LEG_MIN_DIST = 45.0
 _RECEIPT_SECONDS = 3.5
 _HIGHSCORE_PATH = Path.home() / ".crazy_taxi_highscore"
+_FREEROAM_HIGHSCORE_PATH = Path.home() / ".crazy_taxi_freeroam_highscore"
+_FREEROAM_ROUTE_COLOR = (0.25, 0.85, 1.0)
 
 # Shared window RGBs (must match downtown / residential / suburb).
 _GLASS_LIT_RGB = (0.35, 0.42, 0.5)
@@ -167,11 +242,18 @@ class CityApp(ShowBase):
         super().__init__()
         self.screenshot_path = screenshot
         self.disableMouse()
+        # Keep WASD distinct while Shift is held (sprint); otherwise Panda
+        # prefixes events as "shift-w" and movement stops.
+        for thrower in self.buttonThrowers:
+            thrower.node().setModifierButtons(ModifierButtons())
         self.render.setShaderAuto(False)
         # Chase cam = bit 0; minimap = bit 1 (see MiniMap). Lets us drop
         # woodland from the secondary pass without touching main-view quality.
         self.camNode.setCameraMask(BitMask32.bit(0))
         self._playing = False
+        self._free_roam = False
+        self._in_vehicle = False
+        self._driven_parked: ParkedCar | None = None
         self._map_mode = False
         self._keys = {
             "w": False,
@@ -180,8 +262,25 @@ class CityApp(ShowBase):
             "d": False,
             "arrow_left": False,
             "arrow_right": False,
+            "arrow_up": False,
+            "arrow_down": False,
+            "shift": False,
+            "space": False,
         }
         self._car_speed = 0.0
+        self._ped_vz = 0.0
+        self._ped_air_z = 0.0
+        self._jump_latched = False
+        self._plane: NodePath | None = None
+        self._in_plane = False
+        self._plane_alt = 0.0
+        self._plane_pitch = 0.0
+        self._plane_vz = 0.0
+        self._plane_spawn_pos = Vec3(0, 0, 0)
+        self._plane_spawn_h = -90.0
+        self._parachuting = False
+        self._map_picking = False
+        self._freeroam_routing = False
         self._map_x = 0.0
         self._map_y = 0.0
         self._time_of_day = TimeOfDay(hour=10.0)
@@ -190,7 +289,9 @@ class CityApp(ShowBase):
         self._last_weather_label = ""
         self._last_window_glow = -1.0
         self._last_headlight_boost = -1.0
-        self._high_score = self._load_high_score()
+        self._taxi_high_score = self._load_score_file(_HIGHSCORE_PATH)
+        self._freeroam_high_score = self._load_score_file(_FREEROAM_HIGHSCORE_PATH)
+        self._loot_footprints: list[tuple[float, float, float, float]] = []
 
         self._world = self.render.attachNewNode("world")
         self._colliders = CollisionWorld(cell_size=8.0)
@@ -205,13 +306,18 @@ class CityApp(ShowBase):
         self._build_highway_loop()
         self._build_airport()
         self._build_trees()
+        self._build_parked_cars()
+        self._build_loot()
         self._build_traffic_lights()
         self._spawn_player_car()
+        self._spawn_player_pedestrian()
         self._setup_gps()
         self._spawn_npc_traffic()
         self._spawn_enforcement()
         self._build_lighting()
-        self._precip = PrecipitationFX(self.render)
+        self._world.setScale(_WORLD_SCALE)
+        # Precip lives under ``_world`` so streaks scale with the city.
+        self._precip = PrecipitationFX(self._world)
         self._setup_camera()
         self._setup_minimap()
         self._setup_fps_counter()
@@ -241,6 +347,10 @@ class CityApp(ShowBase):
             self._pursuit_hud.hide()
         if hasattr(self, "_enforcement_flash"):
             self._enforcement_flash.hide()
+        if hasattr(self, "_prompt_hud"):
+            self._prompt_hud.hide()
+        if hasattr(self, "_loot"):
+            self._loot.hide()
         self._cancel_receipt(roll_next=False)
         self._title_root = DirectFrame(
             frameColor=(1.0, 1.0, 1.0, 1.0),
@@ -250,7 +360,7 @@ class CityApp(ShowBase):
         DirectLabel(
             text="Crazy Taxi",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.32),
+            pos=(0.0, 0.0, 0.38),
             scale=0.16,
             text_fg=(0.08, 0.08, 0.1, 1),
             text_align=TextNode.ACenter,
@@ -258,10 +368,20 @@ class CityApp(ShowBase):
             relief=None,
         )
         DirectLabel(
-            text=f"High Score  ${self._high_score:.0f}",
+            text=f"Taxi High Score  ${self._taxi_high_score:.0f}",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.10),
-            scale=0.065,
+            pos=(0.0, 0.0, 0.16),
+            scale=0.055,
+            text_fg=(0.22, 0.22, 0.26, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+            relief=None,
+        )
+        DirectLabel(
+            text=f"Free Roam High Score  ${self._freeroam_high_score:.0f}",
+            parent=self._title_root,
+            pos=(0.0, 0.0, 0.06),
+            scale=0.055,
             text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -270,8 +390,8 @@ class CityApp(ShowBase):
         DirectButton(
             text="Start Driving",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.14),
-            scale=0.075,
+            pos=(0.0, 0.0, -0.12),
+            scale=0.07,
             pad=(0.45, 0.28),
             text_fg=(1.0, 1.0, 1.0, 1),
             text_align=TextNode.ACenter,
@@ -281,10 +401,23 @@ class CityApp(ShowBase):
             command=self._start_driving,
         )
         DirectButton(
+            text="Free Roam",
+            parent=self._title_root,
+            pos=(0.0, 0.0, -0.28),
+            scale=0.07,
+            pad=(0.45, 0.28),
+            text_fg=(1.0, 1.0, 1.0, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0.15, 0.45, 0.85, 1),
+            relief=1,
+            borderWidth=(0.03, 0.03),
+            command=self._start_free_roam,
+        )
+        DirectButton(
             text="Map View",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.32),
-            scale=0.075,
+            pos=(0.0, 0.0, -0.44),
+            scale=0.07,
             pad=(0.45, 0.28),
             text_fg=(0.12, 0.1, 0.05, 1),
             text_align=TextNode.ACenter,
@@ -302,37 +435,52 @@ class CityApp(ShowBase):
             self._title_root = None
 
     @staticmethod
-    def _load_high_score() -> float:
+    def _load_score_file(path: Path) -> float:
         try:
-            return max(0.0, float(_HIGHSCORE_PATH.read_text(encoding="utf-8").strip()))
+            return max(0.0, float(path.read_text(encoding="utf-8").strip()))
         except (OSError, ValueError):
             return 0.0
 
-    def _save_high_score(self) -> None:
+    @staticmethod
+    def _save_score_file(path: Path, value: float) -> None:
         try:
-            _HIGHSCORE_PATH.write_text(f"{self._high_score:.0f}\n", encoding="utf-8")
+            path.write_text(f"{value:.0f}\n", encoding="utf-8")
         except OSError:
             pass
 
-    def _maybe_update_high_score(self) -> None:
-        if self._cash <= self._high_score:
+    def _maybe_update_taxi_high_score(self) -> None:
+        if self._cash <= self._taxi_high_score:
             return
-        self._high_score = self._cash
-        self._save_high_score()
+        self._taxi_high_score = self._cash
+        self._save_score_file(_HIGHSCORE_PATH, self._taxi_high_score)
+
+    def _maybe_update_freeroam_high_score(self) -> None:
+        if self._cash <= self._freeroam_high_score:
+            return
+        self._freeroam_high_score = self._cash
+        self._save_score_file(_FREEROAM_HIGHSCORE_PATH, self._freeroam_high_score)
 
     def _start_driving(self) -> None:
         if self._playing or self._map_mode:
             return
         self._playing = True
+        self._free_roam = False
+        self._in_vehicle = True
+        self._driven_parked = None
         self._cash = 0.0
         self._bonus_time = 0.0
         self._camera_shake = 0.0
+        self._player_car.show()
+        self._player_ped.hide()
+        if hasattr(self, "_loot"):
+            self._loot.hide()
         if hasattr(self, "_enforcement"):
             self._enforcement.reset()
         self._dismiss_title()
         self._world.show()
         self._apply_current_atmosphere(update_sky=True)
         self._clock_text.show()
+        self._reset_chase_camera(on_foot=False)
         self._bind_controls()
         self._roll_new_fare()
         if hasattr(self, "_patrol_hud"):
@@ -340,11 +488,109 @@ class CityApp(ShowBase):
             self._update_patrol_hud()
         if hasattr(self, "_pursuit_hud"):
             self._pursuit_hud.hide()
+        if hasattr(self, "_prompt_hud"):
+            self._prompt_hud.hide()
         self._minimap.show()
-        self._minimap.update(self._player_car)
+        self._minimap.update(self._camera_target())
         self._update_camera()
         if not self.taskMgr.hasTaskNamed("time-of-day"):
             self.taskMgr.add(self._time_task, "time-of-day")
+
+    def _start_free_roam(self) -> None:
+        if self._playing or self._map_mode:
+            return
+        self._playing = True
+        self._free_roam = True
+        self._in_vehicle = False
+        self._driven_parked = None
+        self._in_plane = False
+        self._parachuting = False
+        self._car_speed = 0.0
+        self._reset_plane_flight()
+        set_parachute_visible(self._player_ped, False)
+        self._cash = 0.0
+        self._bonus_time = 0.0
+        self._camera_shake = 0.0
+        self._fare_phase = "idle"
+        self._cancel_receipt(roll_next=False)
+        self._clear_freeroam_route()
+        self._pickup_zone.hide()
+        self._dropoff_zone.hide()
+        self._passenger.clear()
+        self._player_car.hide()
+        mid = self._arterial_center
+        self._player_ped.setPos(mid + 2.0, mid + 2.0, self._road_surface_z)
+        self._player_ped.setH(0.0)
+        reset_player_anim(self._player_ped, surface_z=self._road_surface_z)
+        self._reset_ped_jump()
+        self._player_ped.show()
+        if hasattr(self, "_loot"):
+            self._loot.reset_session()
+        if hasattr(self, "_enforcement"):
+            self._enforcement.reset()
+        self._dismiss_title()
+        self._world.show()
+        self._apply_current_atmosphere(update_sky=True)
+        self._clock_text.show()
+        self._reset_chase_camera(on_foot=True)
+        self._bind_controls()
+        self._update_score_hud()
+        self._score_hud.show()
+        if hasattr(self, "_gps_hud"):
+            self._set_gps_hud_text("M map · click to set route")
+            self._gps_hud.show()
+        if hasattr(self, "_fare_hud"):
+            self._fare_hud.hide()
+        if hasattr(self, "_patrol_hud"):
+            self._patrol_hud.hide()
+        if hasattr(self, "_pursuit_hud"):
+            self._pursuit_hud.hide()
+        if hasattr(self, "_prompt_hud"):
+            self._prompt_hud.show()
+            self._update_prompt_hud()
+        self._minimap.show()
+        self._minimap.update(self._camera_target())
+        self._update_camera()
+        if not self.taskMgr.hasTaskNamed("time-of-day"):
+            self.taskMgr.add(self._time_task, "time-of-day")
+
+    def _exit_free_roam(self) -> None:
+        if not (self._playing and self._free_roam):
+            return
+        if self._in_vehicle:
+            if self._in_plane:
+                self._exit_plane(force=True)
+            else:
+                self._exit_vehicle()
+        self._playing = False
+        self._free_roam = False
+        self._in_vehicle = False
+        self._driven_parked = None
+        self._in_plane = False
+        self._parachuting = False
+        self._car_speed = 0.0
+        self._reset_plane_flight()
+        set_parachute_visible(self._player_ped, False)
+        self._respawn_plane_at_airport()
+        self._clear_freeroam_route()
+        self._ignore_controls()
+        if self.taskMgr.hasTaskNamed("drive-car"):
+            self.taskMgr.remove("drive-car")
+        if self.taskMgr.hasTaskNamed("drag-camera"):
+            self.taskMgr.remove("drag-camera")
+        if hasattr(self, "_loot"):
+            self._loot.hide()
+        self._player_ped.hide()
+        self._player_car.show()
+        if hasattr(self, "_prompt_hud"):
+            self._prompt_hud.hide()
+        if hasattr(self, "_score_hud"):
+            self._score_hud.hide()
+        if hasattr(self, "_gps_hud"):
+            self._gps_hud.hide()
+        self._minimap.hide()
+        self._world.hide()
+        self._show_title_screen()
 
     def _enter_map_mode(self) -> None:
         if self._playing or self._map_mode:
@@ -419,8 +665,8 @@ class CityApp(ShowBase):
         return task.cont
 
     def _update_map_camera(self) -> None:
-        self.camera.setPos(self._map_x, self._map_y, _MAP_HEIGHT)
-        self.camera.lookAt(self._map_x, self._map_y, 0.0)
+        self.camera.setPos(self._world, self._map_x, self._map_y, _MAP_HEIGHT)
+        self.camera.lookAt(self._world, self._map_x, self._map_y, 0.0)
 
     def _build_ground(self) -> None:
         ground_top = _ROAD_Z - _ROAD_THICKNESS * 0.5
@@ -566,6 +812,7 @@ class CityApp(ShowBase):
             west_extend=_ARTERIAL_WEST_EXTEND,
             surface_z=self._road_surface_z,
             colliders=self._colliders,
+            loot_sites=self._loot_footprints,
         )
 
     def _build_south_loop(self) -> None:
@@ -662,6 +909,7 @@ class CityApp(ShowBase):
             surface_z=self._road_surface_z,
             blocks=8,
             colliders=self._colliders,
+            loot_sites=self._loot_footprints,
         )
 
     def _build_townhouses(self) -> None:
@@ -675,18 +923,21 @@ class CityApp(ShowBase):
             surface_z=self._road_surface_z,
             downtown_blocks=8,
             colliders=self._colliders,
+            loot_sites=self._loot_footprints,
         )
 
     def _build_airport(self) -> None:
         """Airport campus on the northern tip of the vertical arterial."""
         tip_y = _HIGHWAY_HALF + _ARTERIAL_NORTH_EXTEND
-        self._airport = build_airport(
+        self._airport, self._plane = build_airport(
             self._world,
             self._arterial_center,
             tip_y,
             self._road_surface_z,
             colliders=self._colliders,
         )
+        self._plane_spawn_pos = self._plane.getPos()
+        self._plane_spawn_h = self._plane.getH()
 
     def _build_trees(self) -> None:
         """Street trees plus forest on undeveloped plate land."""
@@ -730,6 +981,26 @@ class CityApp(ShowBase):
         # Minimap skips woodland — same look in the chase camera, cheaper 2nd pass.
         self._trees.hide(BitMask32.bit(1))
 
+    def _build_parked_cars(self) -> None:
+        """A few static cars on mid-block curb lanes around the city."""
+        self._parked_cars_root, self._parked_car_list = build_parked_cars(
+            self._world,
+            road_centers=self._road_centers,
+            road_width=_ROAD_WIDTH,
+            arterial_width=_ARTERIAL_WIDTH,
+            arterial_index=_ARTERIAL_INDEX,
+            downtown_blocks=8,
+            surface_z=self._road_surface_z,
+        )
+
+    def _build_loot(self) -> None:
+        """Green-outline loot targets for Free Roam (subset of houses/buildings)."""
+        self._loot = LootManager.from_footprints(
+            self._world,
+            self._loot_footprints,
+            surface_z=self._road_surface_z,
+        )
+
     def _build_traffic_lights(self) -> None:
         """Working signals at the arterial cross and highway junctions."""
         self._traffic_lights, self._traffic_light_system = build_traffic_lights(
@@ -755,6 +1026,15 @@ class CityApp(ShowBase):
         self._player_car.setPos(mid, mid, self._road_surface_z)
         # Face north along the arterial N–S road.
         self._player_car.setH(0.0)
+
+    def _spawn_player_pedestrian(self) -> None:
+        """On-foot avatar for Free Roam; hidden until that mode starts."""
+        mid = self._arterial_center
+        self._player_ped = make_player_pedestrian(self._world)
+        self._player_ped.setPos(mid + 2.0, mid + 2.0, self._road_surface_z)
+        self._player_ped.setH(0.0)
+        reset_player_anim(self._player_ped, surface_z=self._road_surface_z)
+        self._player_ped.hide()
 
     def _setup_gps(self) -> None:
         """Build the city road graph and pickup / drop-off fare zones."""
@@ -786,6 +1066,13 @@ class CityApp(ShowBase):
         self._dropoff_zone = FareZone(
             self._world, kind="dropoff", radius=_FARE_ZONE_RADIUS
         )
+        self._freeroam_dest_zone = FareZone(
+            self._world,
+            kind="dropoff",
+            radius=_FARE_ZONE_RADIUS * 0.85,
+            color=_FREEROAM_ROUTE_COLOR,
+        )
+        self._passenger = PassengerActor(self._world)
         # "pickup" → drive to passenger · "dropoff" → deliver · "idle" → done
         self._fare_phase = "idle"
         self._cash = 0.0
@@ -871,6 +1158,18 @@ class CityApp(ShowBase):
         self._enforcement_flash_text = ""
         self._enforcement_flash_timer = 0.0
         self._enforcement_flash.hide()
+        self._prompt_hud = OnscreenText(
+            text="",
+            parent=self.a2dBottomCenter,
+            pos=(0.0, 0.08),
+            scale=0.048,
+            fg=(0.95, 0.95, 0.92, 0.98),
+            shadow=(0.0, 0.0, 0.0, 0.55),
+            align=TextNode.ACenter,
+            mayChange=True,
+        )
+        self._prompt_hud_text = ""
+        self._prompt_hud.hide()
         self._receipt_root = None
 
     def _pick_far_node(
@@ -919,6 +1218,7 @@ class CityApp(ShowBase):
         self._pickup_zone.set_pos(pickup)
         self._dropoff_zone.set_pos(dropoff)
         self._dropoff_zone.hide()  # revealed after the passenger boards
+        self._passenger.spawn_waiting(pickup)
 
         self._gps_guidance.set_line_color(PICKUP_LINE_COLOR)
         path = self._gps.set_destination(car_pos, pickup)
@@ -953,6 +1253,7 @@ class CityApp(ShowBase):
         self._dropoff_elapsed = 0.0
         self._pickup_zone.hide()
         self._dropoff_zone.show()
+        self._passenger.begin_board(self._player_car)
         self._gps_guidance.set_line_color(DROPOFF_LINE_COLOR)
         car_pos = self._player_car.getPos()
         path = self._gps.set_destination(car_pos, self._fare_dropoff)
@@ -977,12 +1278,13 @@ class CityApp(ShowBase):
         )
         self._cash += payout.total
         self._bonus_time += payout.bonus_time
-        self._maybe_update_high_score()
+        self._maybe_update_taxi_high_score()
         self._fare_phase = "idle"
         self._gps.clear()
         self._gps_guidance.clear()
         self._pickup_zone.hide()
         self._dropoff_zone.hide()
+        self._passenger.begin_alight(self._player_car, self._fare_dropoff)
         self._gps_status = f"{payout.rank}  ·  +${payout.total:.0f}"
         self._update_gps_hud()
         self._update_score_hud()
@@ -1008,6 +1310,10 @@ class CityApp(ShowBase):
         self._hide_receipt()
         was_pending = self._fare_receipt_pending
         self._fare_receipt_pending = False
+        if hasattr(self, "_passenger"):
+            # Drop orphan hop-out / thanks when a new fare is forced early.
+            if not roll_next:
+                self._passenger.clear()
         if roll_next and was_pending and self._playing:
             self._roll_new_fare()
 
@@ -1207,15 +1513,54 @@ class CityApp(ShowBase):
         dt = min(self.clock.getDt(), 0.05)
         player_x = player_y = None
         player_speed = 0.0
-        if self._playing and hasattr(self, "_player_car"):
-            player_x = self._player_car.getX()
-            player_y = self._player_car.getY()
-            player_speed = self._car_speed
+        player_heading = None
+        player_radius = 0.0
+        hazards: list = []
+        if self._playing:
+            plane = self._plane
+            plane_airborne = bool(
+                self._in_plane and self._plane_alt > 0.05
+            )
+            # Flying plane is not a ground obstacle — don't make NPCs brake
+            # for its shadow on the street.
+            if self._in_plane and plane is not None and not plane_airborne:
+                player_x = plane.getX()
+                player_y = plane.getY()
+                player_speed = self._car_speed
+                player_heading = plane.getH()
+                player_radius = _PLANE_COLLIDE_RADIUS
+            elif not (self._in_plane and plane_airborne):
+                target = self._camera_target()
+                player_x = target.getX()
+                player_y = target.getY()
+                if self._in_vehicle:
+                    player_speed = self._car_speed
+                    player_heading = target.getH()
+                    player_radius = _CAR_COLLIDE_RADIUS
+            # Parked / abandoned plane still blocks ground traffic.
+            if (
+                plane is not None
+                and not plane.isEmpty()
+                and not self._in_plane
+                and self._plane_alt <= 0.05
+            ):
+                hazards.append(
+                    (
+                        plane.getX(),
+                        plane.getY(),
+                        0.0,
+                        plane.getH(),
+                        _PLANE_COLLIDE_RADIUS,
+                    )
+                )
         self._npc_traffic.update(
             dt,
             player_x=player_x,
             player_y=player_y,
             player_speed=player_speed,
+            player_heading=player_heading,
+            player_radius=player_radius,
+            hazards=hazards or None,
         )
         return task.cont
 
@@ -1281,7 +1626,7 @@ class CityApp(ShowBase):
                 self._cash = max(0.0, self._cash + event.cash_delta)
                 self._update_score_hud()
                 if event.cash_delta > 0.0:
-                    self._maybe_update_high_score()
+                    self._maybe_update_taxi_high_score()
             if event.message:
                 self._flash_enforcement(event.message)
             if event.shake > 0.0:
@@ -1335,8 +1680,8 @@ class CityApp(ShowBase):
             self._last_clock_text = clock
             self._last_weather_label = weather
             self._refresh_clock_hud()
-        if hasattr(self, "_player_car"):
-            self._precip.update(dt, self._player_car.getPos())
+        if self._playing:
+            self._precip.update(dt, self._camera_target().getPos(self._world))
         return task.cont
 
     def _apply_atmosphere(self, atm: Atmosphere, *, update_sky: bool) -> None:
@@ -1344,7 +1689,8 @@ class CityApp(ShowBase):
         self._sun_light.setColor((*atm.sun, 1))
         self._sun_np.setHpr(*atm.sun_hpr)
         self._fog.setColor(*atm.fog_color)
-        self._fog.setExpDensity(atm.fog_density)
+        # World scale stretches render-space distances; thicken fog to match.
+        self._fog.setExpDensity(atm.fog_density * _WORLD_SCALE)
         if update_sky:
             self.setBackgroundColor(*atm.sky, 1)
         self._apply_night_glow(atm.window_glow, atm.headlight_boost)
@@ -1372,13 +1718,13 @@ class CityApp(ShowBase):
     def _setup_camera(self) -> None:
         self.camLens.setFar(_CAMERA_FAR)
         self.camLens.setNear(0.05)
-        # Chase camera tuned for the sedan scale.
-        self._chase_back = 3.2
-        self._chase_height = 1.45
+        # Orbit chase: distance + pitch + yaw offset (drag / wheel).
+        self._chase_distance = _CHASE_CAR_DISTANCE
+        self._chase_pitch = _CHASE_CAR_PITCH
         self._chase_look_ahead = 2.0
         self._chase_yaw_offset = 0.0
-        self.min_distance = 1.5
-        self.max_distance = 12.0
+        self.min_distance = _CHASE_DIST_MIN
+        self.max_distance = _CHASE_DIST_MAX
         self.dragging = False
         self._drag_moved = False
         self._press_x = 0.0
@@ -1387,17 +1733,48 @@ class CityApp(ShowBase):
         self.last_y = 0.0
         self._click_drag_threshold = 0.02
 
+    def _reset_chase_camera(
+        self,
+        *,
+        on_foot: bool = False,
+        plane: bool = False,
+        parachute: bool = False,
+        yaw: float | None = None,
+    ) -> None:
+        """Restore mode-appropriate orbit defaults (keeps no sticky car framing)."""
+        if parachute:
+            self._chase_distance = _CHASE_PARA_DISTANCE
+            self._chase_pitch = _CHASE_PARA_PITCH
+            # Absolute world yaw while parachuting (free-look, not body-locked).
+            self._chase_yaw_offset = 0.0 if yaw is None else float(yaw)
+            self.max_distance = _CHASE_PARA_DIST_MAX
+            return
+        self.max_distance = _CHASE_DIST_MAX
+        if on_foot:
+            self._chase_distance = _CHASE_PED_DISTANCE
+            self._chase_pitch = _CHASE_PED_PITCH
+        elif plane:
+            self._chase_distance = _CHASE_PLANE_DISTANCE
+            self._chase_pitch = _CHASE_PLANE_PITCH
+        else:
+            self._chase_distance = _CHASE_CAR_DISTANCE
+            self._chase_pitch = _CHASE_CAR_PITCH
+        self._chase_yaw_offset = 0.0
+
     def _setup_minimap(self) -> None:
         """Corner top-down view that follows the taxi while driving."""
         span_x = _BOUNDS_EAST - _BOUNDS_WEST
         span_y = _BOUNDS_NORTH - _BOUNDS_SOUTH
         self._minimap = MiniMap(
             self,
-            full_view_size=max(span_x, span_y) + 24.0,
+            # Film size is in render units; match the scaled city extent.
+            view_size=72.0 * _WORLD_SCALE,
+            full_view_size=(max(span_x, span_y) + 24.0) * _WORLD_SCALE,
             full_center=(
-                (_BOUNDS_WEST + _BOUNDS_EAST) * 0.5,
-                (_BOUNDS_SOUTH + _BOUNDS_NORTH) * 0.5,
+                (_BOUNDS_WEST + _BOUNDS_EAST) * 0.5 * _WORLD_SCALE,
+                (_BOUNDS_SOUTH + _BOUNDS_NORTH) * 0.5 * _WORLD_SCALE,
             ),
+            height=140.0 * _WORLD_SCALE,
         )
 
     def _setup_fps_counter(self) -> None:
@@ -1431,8 +1808,13 @@ class CityApp(ShowBase):
         for key in self._keys:
             self.accept(key, self._set_key, [key, True])
             self.accept(f"{key}-up", self._set_key, [key, False])
-        self.accept("r", self._roll_new_fare)
-        self.accept("R", self._roll_new_fare)
+        if self._free_roam:
+            self.accept("e", self._on_interact)
+            self.accept("E", self._on_interact)
+            self.accept("backspace", self._exit_free_roam)
+        else:
+            self.accept("r", self._roll_new_fare)
+            self.accept("R", self._roll_new_fare)
         self.accept("m", self._toggle_full_minimap)
         self.accept("M", self._toggle_full_minimap)
         self.accept("wheel_up", self._zoom, [0.94])
@@ -1444,14 +1826,265 @@ class CityApp(ShowBase):
         if not self.taskMgr.hasTaskNamed("drag-camera"):
             self.taskMgr.add(self._drag_task, "drag-camera")
 
+    def _ignore_controls(self) -> None:
+        self.ignore("escape")
+        for key in self._keys:
+            self.ignore(key)
+            self.ignore(f"{key}-up")
+        self.ignore("r")
+        self.ignore("R")
+        self.ignore("e")
+        self.ignore("E")
+        self.ignore("backspace")
+        self.ignore("m")
+        self.ignore("M")
+        self.ignore("wheel_up")
+        self.ignore("wheel_down")
+        self.ignore("mouse1")
+        self.ignore("mouse1-up")
+
     def _toggle_full_minimap(self) -> None:
         if not self._playing:
             return
         self._minimap.toggle_full()
-        self._minimap.update(self._player_car)
+        self._minimap.update(self._camera_target())
 
     def _set_key(self, key: str, down: bool) -> None:
         self._keys[key] = down
+
+    def _camera_target(self):
+        """Node the chase cam / minimap follow (ped, plane, stolen car, or taxi)."""
+        if self._parachuting or (self._free_roam and not self._in_vehicle):
+            return self._player_ped
+        if self._in_plane and self._plane is not None:
+            return self._plane
+        if self._driven_parked is not None:
+            return self._driven_parked.node
+        return self._player_car
+
+    def _active_vehicle(self):
+        if self._in_plane and self._plane is not None:
+            return self._plane
+        if self._driven_parked is not None:
+            return self._driven_parked.node
+        return self._player_car
+
+    def _on_interact(self) -> None:
+        if not (self._playing and self._free_roam):
+            return
+        if self._parachuting:
+            return
+        if self._in_vehicle:
+            self._exit_vehicle()
+            return
+        px = self._player_ped.getX()
+        py = self._player_ped.getY()
+        if self._plane is not None and plane_near(self._plane, px, py):
+            self._enter_plane()
+            return
+        car = nearest_parked_car(self._parked_car_list, px, py)
+        if car is not None:
+            self._enter_vehicle(car)
+            return
+        payout = self._loot.try_loot(px, py)
+        if payout is None:
+            return
+        self._cash += payout
+        self._update_score_hud()
+        self._maybe_update_freeroam_high_score()
+        self._set_prompt_hud_text(f"+${payout:.0f}")
+        self._enforcement_flash_timer = 1.2
+
+    def _enter_vehicle(self, car: ParkedCar) -> None:
+        self._driven_parked = car
+        self._in_vehicle = True
+        self._in_plane = False
+        self._car_speed = 0.0
+        self._player_ped.hide()
+        reset_player_anim(self._player_ped, surface_z=self._road_surface_z)
+        self._reset_ped_jump()
+        self._reset_chase_camera(on_foot=False)
+        self._update_prompt_hud()
+
+    def _enter_plane(self) -> None:
+        if self._plane is None:
+            return
+        self._in_vehicle = True
+        self._in_plane = True
+        self._driven_parked = None
+        self._car_speed = 0.0
+        self._plane_alt = max(0.0, self._plane.getZ() - self._road_surface_z)
+        self._plane_pitch = self._plane.getP()
+        self._plane_vz = 0.0
+        self._player_ped.hide()
+        reset_player_anim(self._player_ped, surface_z=self._road_surface_z)
+        self._reset_ped_jump()
+        self._reset_chase_camera(on_foot=False, plane=True)
+        self._update_prompt_hud()
+
+    def _exit_vehicle(self) -> None:
+        if self._in_plane:
+            self._exit_plane()
+            return
+        car = self._driven_parked
+        if car is None:
+            self._in_vehicle = False
+            return
+        car.sync_from_node()
+        heading = math.radians(car.node.getH())
+        # Step out to the passenger side (+local X).
+        side = 1.0
+        ox = math.cos(heading) * side * 1.15
+        oy = math.sin(heading) * side * 1.15
+        px = car.node.getX() + ox
+        py = car.node.getY() + oy
+        px, py, _ = self._colliders.resolve_circle(px, py, _PED_COLLIDE_RADIUS)
+        self._player_ped.setPos(px, py, self._road_surface_z)
+        self._player_ped.setH(car.node.getH())
+        reset_player_anim(self._player_ped, surface_z=self._road_surface_z)
+        self._reset_ped_jump()
+        self._player_ped.show()
+        self._driven_parked = None
+        self._in_vehicle = False
+        self._car_speed = 0.0
+        self._reset_chase_camera(on_foot=True)
+        self._update_prompt_hud()
+
+    def _exit_plane(self, *, force: bool = False) -> None:
+        plane = self._plane
+        if plane is None:
+            self._in_vehicle = False
+            self._in_plane = False
+            return
+        # Midair bailout → parachute (unless leaving Free Roam entirely).
+        if not force and self._plane_alt > _PLANE_BAILOUT_ALT:
+            self._bailout_with_parachute()
+            return
+        if force and self._plane_alt > 0.0:
+            self._plane_alt = 0.0
+            self._plane_vz = 0.0
+            self._plane_pitch = 0.0
+            plane.setP(0.0)
+            plane.setR(0.0)
+            plane.setZ(self._road_surface_z)
+        heading = math.radians(plane.getH())
+        side = 1.0
+        ox = math.cos(heading) * side * 3.2
+        oy = math.sin(heading) * side * 3.2
+        px = plane.getX() + ox
+        py = plane.getY() + oy
+        px, py, _ = self._colliders.resolve_circle(px, py, _PED_COLLIDE_RADIUS)
+        px, py, _ = resolve_against_plane(px, py, _PED_COLLIDE_RADIUS, plane)
+        self._player_ped.setPos(px, py, self._road_surface_z)
+        self._player_ped.setH(plane.getH())
+        reset_player_anim(self._player_ped, surface_z=self._road_surface_z)
+        self._reset_ped_jump()
+        self._player_ped.show()
+        self._in_plane = False
+        self._in_vehicle = False
+        self._parachuting = False
+        self._car_speed = 0.0
+        self._plane_alt = 0.0
+        self._plane_pitch = 0.0
+        self._plane_vz = 0.0
+        plane.setP(0.0)
+        plane.setR(0.0)
+        plane.setZ(self._road_surface_z)
+        self._reset_chase_camera(on_foot=True)
+        self._update_prompt_hud()
+
+    def _bailout_with_parachute(self) -> None:
+        """Leave the plane midair, deploy chute, and reset the aircraft."""
+        plane = self._plane
+        if plane is None:
+            return
+        px = plane.getX()
+        py = plane.getY()
+        pz = max(plane.getZ(), self._road_surface_z + 1.0)
+        heading = plane.getH()
+        self._in_plane = False
+        self._in_vehicle = False
+        self._car_speed = 0.0
+        self._plane_alt = 0.0
+        self._plane_pitch = 0.0
+        self._plane_vz = 0.0
+        self._parachuting = True
+        self._ped_air_z = pz - self._road_surface_z
+        self._ped_vz = -_PARA_DESCENT * 0.35
+        self._jump_latched = True
+        self._player_ped.setPos(px, py, pz)
+        self._player_ped.setH(heading)
+        self._player_ped.show()
+        set_parachute_visible(self._player_ped, True)
+        self._respawn_plane_at_airport()
+        # Free-look orbit: yaw is world-absolute so A/D steering won't spin the cam.
+        self._reset_chase_camera(parachute=True, yaw=heading)
+        self._set_prompt_hud_text("WASD glide · drag look")
+        self._enforcement_flash_timer = 1.4
+
+    def _respawn_plane_at_airport(self) -> None:
+        """Despawn the active plane and restore it on the runway."""
+        plane = self._plane
+        if plane is None or plane.isEmpty():
+            return
+        plane.hide()
+        plane.setPos(self._plane_spawn_pos)
+        plane.setH(self._plane_spawn_h)
+        plane.setP(0.0)
+        plane.setR(0.0)
+        plane.setZ(self._road_surface_z)
+        plane.show()
+
+    def _reset_ped_jump(self) -> None:
+        self._ped_vz = 0.0
+        self._ped_air_z = 0.0
+        self._jump_latched = False
+
+    def _reset_plane_flight(self) -> None:
+        self._plane_alt = 0.0
+        self._plane_pitch = 0.0
+        self._plane_vz = 0.0
+        if self._plane is not None and not self._plane.isEmpty():
+            # Keep runway spawn pose if we aren't mid-session flying.
+            if not self._in_plane:
+                self._plane.setP(0.0)
+                self._plane.setR(0.0)
+                self._plane.setZ(self._road_surface_z)
+
+    def _set_prompt_hud_text(self, text: str) -> None:
+        if text == self._prompt_hud_text:
+            return
+        self._prompt_hud_text = text
+        self._prompt_hud.setText(text)
+
+    def _update_prompt_hud(self) -> None:
+        if not (self._playing and self._free_roam):
+            self._set_prompt_hud_text("")
+            return
+        if self._parachuting:
+            self._set_prompt_hud_text("WASD glide · drag to look")
+            return
+        if self._in_plane:
+            if self._plane_alt > _PLANE_BAILOUT_ALT:
+                self._set_prompt_hud_text("E  Bail out · Space/Shift pitch")
+            else:
+                self._set_prompt_hud_text("E  Exit Plane")
+            return
+        if self._in_vehicle:
+            self._set_prompt_hud_text("E  Exit Vehicle")
+            return
+        px = self._player_ped.getX()
+        py = self._player_ped.getY()
+        if self._plane is not None and plane_near(self._plane, px, py):
+            self._set_prompt_hud_text("E  Enter Plane")
+            return
+        if nearest_parked_car(self._parked_car_list, px, py) is not None:
+            self._set_prompt_hud_text("E  Enter Vehicle")
+            return
+        if self._loot.nearest_active(px, py) is not None:
+            self._set_prompt_hud_text("E  Loot Building")
+            return
+        self._set_prompt_hud_text("")
 
     def _highway_centerline_dist(self, x: float, y: float) -> float:
         """Distance to the rounded-rect highway centerline."""
@@ -1545,7 +2178,210 @@ class CityApp(ShowBase):
             return task.cont
 
         dt = min(self.clock.getDt(), 0.05)
-        on_road = self._is_on_road(self._player_car.getX(), self._player_car.getY())
+        if self._free_roam and self._parachuting:
+            self._parachute_tick(dt)
+        elif self._free_roam and not self._in_vehicle:
+            self._walk_tick(dt)
+        elif self._free_roam and self._in_plane:
+            self._plane_tick(dt)
+        else:
+            self._vehicle_tick(dt)
+
+        if self._free_roam:
+            self._loot.update(dt)
+            self._update_freeroam_route(dt)
+            if self._enforcement_flash_timer > 0.0:
+                self._enforcement_flash_timer -= dt
+                if self._enforcement_flash_timer <= 0.0:
+                    self._update_prompt_hud()
+            else:
+                self._update_prompt_hud()
+        else:
+            # Traffic enforcement: scale patrols with earnings, pursue violations.
+            vehicle = self._active_vehicle()
+            if hasattr(self, "_enforcement"):
+                player_state = PlayerDriveState(
+                    x=vehicle.getX(),
+                    y=vehicle.getY(),
+                    speed=self._car_speed,
+                    heading=vehicle.getH(),
+                    hit_solid=getattr(self, "_last_hit_solid", False),
+                    on_arterial=self._is_on_arterial(vehicle.getX(), vehicle.getY()),
+                )
+                events = self._enforcement.update(dt, player_state, self._cash)
+                if events:
+                    self._handle_enforcement_events(events)
+                self._update_patrol_hud()
+                self._update_pursuit_hud()
+            if self._enforcement_flash_timer > 0.0:
+                self._enforcement_flash_timer -= dt
+                if self._enforcement_flash_timer <= 0.0:
+                    self._enforcement_flash.hide()
+            if self._camera_shake > 0.0:
+                self._camera_shake = max(0.0, self._camera_shake - dt)
+
+            self._gps.update(self._player_car.getPos())
+            self._tick_fare_timers(dt)
+            self._update_fare_zones()
+            if hasattr(self, "_passenger"):
+                self._passenger.update(dt, self._player_car)
+            self._gps_guidance.update(self._player_car, self._gps, dt=dt)
+            self._update_gps_hud()
+            self._update_fare_hud()
+
+        self._minimap.update(self._camera_target())
+        self._update_camera()
+        return task.cont
+
+    def _parachute_tick(self, dt: float) -> None:
+        """Steer a deployed chute with WASD until touchdown."""
+        ped = self._player_ped
+        steer = 0.0
+        if self._keys["a"]:
+            steer += 1.0
+        if self._keys["d"]:
+            steer -= 1.0
+        if steer != 0.0:
+            ped.setH(ped.getH() + steer * _PARA_TURN_RATE * dt)
+
+        move = 0.0
+        if self._keys["w"]:
+            move += 1.0
+        if self._keys["s"]:
+            move -= 0.55
+        heading = math.radians(ped.getH())
+        speed = _PARA_GLIDE_SPEED * move
+        dx = -math.sin(heading) * speed * dt
+        dy = math.cos(heading) * speed * dt
+        x = ped.getX() + dx
+        y = ped.getY() + dy
+        x_lo = _BOUNDS_WEST + _PED_BOUNDS_PAD
+        x_hi = _BOUNDS_EAST - _PED_BOUNDS_PAD
+        y_lo = _BOUNDS_SOUTH + _PED_BOUNDS_PAD
+        y_hi = _BOUNDS_NORTH - _PED_BOUNDS_PAD
+        x, y, _ = self._colliders.resolve_circle(x, y, _PED_COLLIDE_RADIUS)
+        x, y, _ = resolve_against_parked(
+            x, y, _PED_COLLIDE_RADIUS, self._parked_car_list
+        )
+        # Ignore the runway plane while gliding — it already respawned.
+        x = max(x_lo, min(x_hi, x))
+        y = max(y_lo, min(y_hi, y))
+        ped.setX(x)
+        ped.setY(y)
+
+        # Steady descent with a little flare when holding S near the ground.
+        descent = _PARA_DESCENT
+        if self._keys["s"] and self._ped_air_z < 6.0:
+            descent *= 0.55
+        elif self._keys["w"]:
+            descent *= 1.08
+        self._ped_air_z = max(0.0, self._ped_air_z - descent * dt)
+        z = self._road_surface_z + self._ped_air_z
+        if self._ped_air_z <= 0.05:
+            self._parachuting = False
+            self._ped_air_z = 0.0
+            self._ped_vz = 0.0
+            self._jump_latched = bool(self._keys.get("space"))
+            set_parachute_visible(ped, False)
+            reset_player_anim(ped, surface_z=self._road_surface_z)
+            ped.setPos(x, y, self._road_surface_z)
+            self._reset_chase_camera(on_foot=True)
+            self._enforcement_flash_timer = 0.8
+            self._update_prompt_hud()
+            return
+
+        update_player_anim(
+            ped,
+            dt,
+            moving=move != 0.0,
+            sprinting=False,
+            airborne=False,
+            parachuting=True,
+            surface_z=z,
+        )
+
+    def _walk_tick(self, dt: float) -> None:
+        ped = self._player_ped
+        if self._parachuting:
+            return
+        steer = 0.0
+        if self._keys["a"]:
+            steer += 1.0
+        if self._keys["d"]:
+            steer -= 1.0
+        if steer != 0.0:
+            ped.setH(ped.getH() + steer * _WALK_TURN_RATE * dt)
+
+        move = 0.0
+        if self._keys["w"]:
+            move += 1.0
+        if self._keys["s"]:
+            move -= 1.0
+
+        grounded = self._ped_air_z <= 1e-4 and self._ped_vz <= 0.0
+        want_jump = bool(self._keys.get("space"))
+        if grounded and want_jump and not self._jump_latched:
+            self._ped_vz = _JUMP_SPEED
+            self._ped_air_z = max(self._ped_air_z, 1e-3)
+            self._jump_latched = True
+            grounded = False
+        if not want_jump:
+            self._jump_latched = False
+
+        if not grounded:
+            self._ped_vz -= _JUMP_GRAVITY * dt
+            self._ped_air_z += self._ped_vz * dt
+            if self._ped_air_z <= 0.0:
+                self._ped_air_z = 0.0
+                self._ped_vz = 0.0
+                grounded = True
+
+        sprinting = bool(self._keys.get("shift")) and move > 0.0 and grounded
+        moving = move != 0.0
+        if moving:
+            heading = math.radians(ped.getH())
+            speed = (_SPRINT_SPEED if sprinting else _WALK_SPEED) * move
+            # Keep a bit of air control while jumping.
+            if not grounded:
+                speed *= 0.85
+            dx = -math.sin(heading) * speed * dt
+            dy = math.cos(heading) * speed * dt
+            x = ped.getX() + dx
+            y = ped.getY() + dy
+            x_lo = _BOUNDS_WEST + _PED_BOUNDS_PAD
+            x_hi = _BOUNDS_EAST - _PED_BOUNDS_PAD
+            y_lo = _BOUNDS_SOUTH + _PED_BOUNDS_PAD
+            y_hi = _BOUNDS_NORTH - _PED_BOUNDS_PAD
+            x, y, _ = self._colliders.resolve_circle(x, y, _PED_COLLIDE_RADIUS)
+            x, y, _ = resolve_against_parked(
+                x, y, _PED_COLLIDE_RADIUS, self._parked_car_list
+            )
+            x, y, _ = resolve_against_plane(
+                x,
+                y,
+                _PED_COLLIDE_RADIUS,
+                self._plane,
+                ignore=self._plane_alt > 0.05,
+            )
+            nx, ny = self._npc_traffic.soft_push_player(x, y, _PED_COLLIDE_RADIUS)
+            x, y = nx, ny
+            x = max(x_lo, min(x_hi, x))
+            y = max(y_lo, min(y_hi, y))
+            ped.setX(x)
+            ped.setY(y)
+
+        update_player_anim(
+            ped,
+            dt,
+            moving=moving and grounded,
+            sprinting=sprinting,
+            airborne=not grounded,
+            surface_z=self._road_surface_z + self._ped_air_z,
+        )
+
+    def _vehicle_tick(self, dt: float) -> None:
+        vehicle = self._active_vehicle()
+        on_road = self._is_on_road(vehicle.getX(), vehicle.getY())
         speed_cap = _CAR_MAX_SPEED if on_road else _CAR_MAX_SPEED * _CAR_OFFROAD_SPEED_SCALE
         reverse_cap = speed_cap * 0.45
 
@@ -1591,14 +2427,14 @@ class CityApp(ShowBase):
             turn = steer * _CAR_TURN_RATE * speed_factor * dt
             if self._car_speed < 0.0:
                 turn = -turn
-            self._player_car.setH(self._player_car.getH() + turn)
+            vehicle.setH(vehicle.getH() + turn)
 
-        heading = math.radians(self._player_car.getH())
+        heading = math.radians(vehicle.getH())
         # Local +Y is forward on the car mesh.
         dx = -math.sin(heading) * self._car_speed * dt
         dy = math.cos(heading) * self._car_speed * dt
-        x = self._player_car.getX()
-        y = self._player_car.getY()
+        x = vehicle.getX()
+        y = vehicle.getY()
         x_lo = _BOUNDS_WEST + _CAR_BOUNDS_PAD
         x_hi = _BOUNDS_EAST - _CAR_BOUNDS_PAD
         y_lo = _BOUNDS_SOUTH + _CAR_BOUNDS_PAD
@@ -1611,13 +2447,31 @@ class CityApp(ShowBase):
         step_dy = dy / steps
         radius = _CAR_COLLIDE_RADIUS
         hit_solid = False
+        ignore = self._driven_parked
         for _ in range(steps):
             x += step_dx
             y += step_dy
             x, y, hit = self._colliders.resolve_circle(x, y, radius)
             if hit:
                 hit_solid = True
-                # Kill residual motion into the obstacle for this frame.
+                step_dx = 0.0
+                step_dy = 0.0
+            x, y, parked_hit = resolve_against_parked(
+                x, y, radius, self._parked_car_list, ignore=ignore
+            )
+            if parked_hit:
+                hit_solid = True
+                step_dx = 0.0
+                step_dy = 0.0
+            x, y, plane_hit = resolve_against_plane(
+                x,
+                y,
+                radius,
+                self._plane,
+                ignore=self._in_plane or self._plane_alt > 0.05,
+            )
+            if plane_hit:
+                hit_solid = True
                 step_dx = 0.0
                 step_dy = 0.0
 
@@ -1634,48 +2488,202 @@ class CityApp(ShowBase):
             y = max(y_lo, min(y_hi, y))
         if hit_solid:
             self._car_speed *= 0.35
-        self._player_car.setPos(x, y, self._road_surface_z)
+        self._last_hit_solid = hit_solid
+        vehicle.setPos(x, y, self._road_surface_z)
+        if self._driven_parked is not None:
+            self._driven_parked.sync_from_node()
 
-        # Traffic enforcement: scale patrols with earnings, pursue violations.
-        if hasattr(self, "_enforcement"):
-            player_state = PlayerDriveState(
-                x=x,
-                y=y,
-                speed=self._car_speed,
-                heading=self._player_car.getH(),
-                hit_solid=hit_solid,
-                on_arterial=self._is_on_arterial(x, y),
+    def _plane_tick(self, dt: float) -> None:
+        """Arcade taxi / takeoff / flight for the airport plane."""
+        plane = self._plane
+        if plane is None:
+            return
+
+        taxiing = self._plane_alt <= 0.05
+
+        throttle = 0.0
+        if self._keys["w"]:
+            throttle += 1.0
+        if self._keys["s"]:
+            throttle -= 1.0
+
+        if throttle > 0.0:
+            self._car_speed = min(
+                _PLANE_MAX_SPEED, self._car_speed + _PLANE_ACCEL * throttle * dt
             )
-            events = self._enforcement.update(dt, player_state, self._cash)
-            if events:
-                self._handle_enforcement_events(events)
-            self._update_patrol_hud()
-            self._update_pursuit_hud()
-        if self._enforcement_flash_timer > 0.0:
-            self._enforcement_flash_timer -= dt
-            if self._enforcement_flash_timer <= 0.0:
-                self._enforcement_flash.hide()
-        if self._camera_shake > 0.0:
-            self._camera_shake = max(0.0, self._camera_shake - dt)
+        elif throttle < 0.0:
+            if taxiing:
+                # Ground taxi: S reverses; while rolling forward it also brakes.
+                self._car_speed = max(
+                    -_PLANE_REVERSE_SPEED,
+                    self._car_speed + _PLANE_BRAKE * throttle * dt,
+                )
+            else:
+                # In the air, S only bleeds forward airspeed.
+                self._car_speed = max(
+                    0.0, self._car_speed + _PLANE_BRAKE * throttle * dt
+                )
+        elif self._car_speed > 0.0:
+            self._car_speed = max(0.0, self._car_speed - _PLANE_COAST * dt)
+        elif self._car_speed < 0.0:
+            self._car_speed = min(0.0, self._car_speed + _PLANE_COAST * dt)
 
-        self._gps.update(self._player_car.getPos())
-        self._tick_fare_timers(dt)
-        self._update_fare_zones()
-        self._gps_guidance.update(self._player_car, self._gps, dt=dt)
-        self._update_gps_hud()
-        self._update_fare_hud()
-        self._minimap.update(self._player_car)
-        self._update_camera()
-        return task.cont
+        # Pitch: Space / Up = nose up, Shift / Down = nose down.
+        pitch_input = 0.0
+        if self._keys.get("space") or self._keys.get("arrow_up"):
+            pitch_input += 1.0
+        if self._keys.get("shift") or self._keys.get("arrow_down"):
+            pitch_input -= 1.0
+        if pitch_input != 0.0:
+            self._plane_pitch = max(
+                -_PLANE_MAX_PITCH,
+                min(
+                    _PLANE_MAX_PITCH,
+                    self._plane_pitch + pitch_input * _PLANE_PITCH_RATE * dt,
+                ),
+            )
+        elif taxiing:
+            # Settle flat while taxiing.
+            self._plane_pitch *= max(0.0, 1.0 - 6.0 * dt)
+
+        can_takeoff = (
+            self._car_speed >= _PLANE_TAKEOFF_SPEED and self._plane_pitch > 3.0
+        )
+        airborne = self._plane_alt > 0.05 or can_takeoff
+
+        steer = 0.0
+        if self._keys["a"]:
+            steer += 1.0
+        if self._keys["d"]:
+            steer -= 1.0
+        if self._keys["arrow_left"]:
+            steer += 1.0
+        if self._keys["arrow_right"]:
+            steer -= 1.0
+        if steer != 0.0 and abs(self._car_speed) > 0.4:
+            speed_factor = min(1.0, abs(self._car_speed) / 10.0)
+            # Tighter turning in the air.
+            turn_scale = 1.15 if airborne else 0.75
+            turn = steer * _PLANE_TURN_RATE * speed_factor * turn_scale * dt
+            if self._car_speed < 0.0:
+                turn = -turn
+            plane.setH(plane.getH() + turn)
+
+        # Arcade vertical: climb/dive from pitch once moving fast enough.
+        pitch_rad = math.radians(self._plane_pitch)
+        if airborne:
+            if can_takeoff and self._plane_alt < 0.2:
+                self._plane_alt = 0.25
+            climb = math.sin(pitch_rad) * self._car_speed * _PLANE_CLIMB_GAIN
+            # Stall sink when too slow in the air.
+            if self._car_speed < _PLANE_TAKEOFF_SPEED * 0.85:
+                climb -= _PLANE_SINK * (
+                    1.0 - self._car_speed / max(1e-3, _PLANE_TAKEOFF_SPEED)
+                )
+            elif self._plane_pitch < 1.0:
+                climb -= _PLANE_SINK * 0.25
+            self._plane_vz = climb
+            self._plane_alt += self._plane_vz * dt
+            if self._plane_alt > _PLANE_MAX_ALTITUDE:
+                self._plane_alt = _PLANE_MAX_ALTITUDE
+                self._plane_vz = min(0.0, self._plane_vz)
+            if self._plane_alt <= 0.0:
+                impact = self._plane_vz
+                self._plane_alt = 0.0
+                self._plane_vz = 0.0
+                self._plane_pitch = min(self._plane_pitch, 0.0)
+                if impact < -6.0:
+                    self._car_speed *= 0.5
+                airborne = False
+        else:
+            self._plane_vz = 0.0
+            self._plane_alt = 0.0
+
+        heading = math.radians(plane.getH())
+        # Climbing eats a little ground speed; diving adds a touch.
+        ground_speed = self._car_speed * math.cos(pitch_rad)
+        dx = -math.sin(heading) * ground_speed * dt
+        dy = math.cos(heading) * ground_speed * dt
+        x = plane.getX() + dx
+        y = plane.getY() + dy
+        x_lo = _BOUNDS_WEST + _PLANE_BOUNDS_PAD
+        x_hi = _BOUNDS_EAST - _PLANE_BOUNDS_PAD
+        y_lo = _BOUNDS_SOUTH + _PLANE_BOUNDS_PAD
+        y_hi = _BOUNDS_NORTH + 40.0  # runway sits past the north bound pad
+
+        if not airborne:
+            # Taxi: collide with city solids like a wide car.
+            travel = math.hypot(dx, dy)
+            steps = 1 if travel <= 1e-8 else max(1, math.ceil(travel / _CAR_COLLIDE_STEP))
+            step_dx = dx / steps
+            step_dy = dy / steps
+            px, py = plane.getX(), plane.getY()
+            hit_solid = False
+            for _ in range(steps):
+                px += step_dx
+                py += step_dy
+                px, py, hit = self._colliders.resolve_circle(
+                    px, py, _PLANE_COLLIDE_RADIUS
+                )
+                if hit:
+                    hit_solid = True
+                    step_dx = 0.0
+                    step_dy = 0.0
+                px, py, parked_hit = resolve_against_parked(
+                    px, py, _PLANE_COLLIDE_RADIUS, self._parked_car_list
+                )
+                if parked_hit:
+                    hit_solid = True
+                    step_dx = 0.0
+                    step_dy = 0.0
+            x, y = px, py
+            # Yield / bump against NPC traffic while taxiing.
+            nx, ny = self._npc_traffic.soft_push_player(
+                x,
+                y,
+                _PLANE_COLLIDE_RADIUS,
+                npc_radius=_CAR_COLLIDE_RADIUS,
+            )
+            if abs(nx - x) > 1e-5 or abs(ny - y) > 1e-5:
+                hit_solid = True
+                x, y = nx, ny
+            if hit_solid:
+                self._car_speed *= 0.4
+
+        x = max(x_lo, min(x_hi, x))
+        y = max(y_lo, min(y_hi, y))
+        plane.setPos(x, y, self._road_surface_z + self._plane_alt)
+        plane.setP(self._plane_pitch)
+        # Mild bank from yaw input while airborne.
+        bank = 0.0
+        if airborne and steer != 0.0:
+            bank = steer * -18.0
+        plane.setR(bank)
+        self._update_prompt_hud()
 
     def _update_camera(self) -> None:
-        car = self._player_car
-        heading = math.radians(car.getH() + self._chase_yaw_offset)
-        back = self._chase_back
-        height = self._chase_height
-        cx = car.getX() + math.sin(heading) * back
-        cy = car.getY() - math.cos(heading) * back
-        cz = car.getZ() + height
+        target = self._camera_target()
+        pos = target.getPos(self.render)
+        # Parachute: yaw is world-absolute free-look. Otherwise chase behind body.
+        if self._parachuting:
+            heading = math.radians(self._chase_yaw_offset)
+        else:
+            heading = math.radians(target.getH() + self._chase_yaw_offset)
+        pitch = math.radians(self._chase_pitch)
+        # Chase distance stays in render units so the scaled city fills the frame.
+        dist = self._chase_distance
+        horiz = dist * math.cos(pitch)
+        if self._parachuting:
+            look_z = 1.1 * _WORLD_SCALE
+        elif self._free_roam and not self._in_vehicle:
+            look_z = 0.95 * _WORLD_SCALE
+        elif self._in_plane:
+            look_z = 1.4 * _WORLD_SCALE
+        else:
+            look_z = 0.45 * _WORLD_SCALE
+        cx = pos.x + math.sin(heading) * horiz
+        cy = pos.y - math.cos(heading) * horiz
+        cz = pos.z + look_z + dist * math.sin(pitch)
         shake = getattr(self, "_camera_shake", 0.0)
         if shake > 0.0:
             # Brief punch when a ticket lands (or a trap triggers).
@@ -1684,17 +2692,32 @@ class CityApp(ShowBase):
             cy += (random.random() - 0.5) * amp
             cz += (random.random() - 0.5) * amp * 0.5
         self.camera.setPos(cx, cy, cz)
-        look_x = car.getX() - math.sin(heading) * self._chase_look_ahead
-        look_y = car.getY() + math.cos(heading) * self._chase_look_ahead
-        self.camera.lookAt(look_x, look_y, car.getZ() + 0.45)
+        look_ahead = self._chase_look_ahead * max(0.25, math.cos(pitch))
+        if self._parachuting:
+            # Look at the jumper, not ahead of their facing — free-look orbit.
+            look_ahead *= 0.15
+        look_x = pos.x - math.sin(heading) * look_ahead
+        look_y = pos.y + math.cos(heading) * look_ahead
+        self.camera.lookAt(look_x, look_y, pos.z + look_z)
 
     def _zoom(self, factor: float) -> None:
         if not self._playing:
             return
-        self._chase_back = min(
-            self.max_distance, max(self.min_distance, self._chase_back * factor)
+        # Don't pull the chase cam while the cursor is on the Free Roam map.
+        if (
+            self._free_roam
+            and hasattr(self, "_minimap")
+            and self._minimap.visible
+            and self._minimap.contains_mouse()
+        ):
+            return
+        max_dist = (
+            _CHASE_PARA_DIST_MAX if self._parachuting else self.max_distance
         )
-        self._chase_height = min(4.0, max(0.6, self._chase_height * factor))
+        self._chase_distance = min(
+            max_dist,
+            max(self.min_distance, self._chase_distance * factor),
+        )
         self._update_camera()
 
     def _start_drag(self) -> None:
@@ -1702,13 +2725,23 @@ class CityApp(ShowBase):
             return
         self.dragging = True
         self._drag_moved = False
+        self._map_picking = bool(
+            self._free_roam
+            and not self._parachuting
+            and hasattr(self, "_minimap")
+            and self._minimap.visible
+            and self._minimap.contains_mouse()
+        )
         self.last_x = self.mouseWatcherNode.getMouseX()
         self.last_y = self.mouseWatcherNode.getMouseY()
         self._press_x = self.last_x
         self._press_y = self.last_y
 
     def _end_drag(self) -> None:
+        if self._map_picking and not self._drag_moved:
+            self._freeroam_map_click()
         self.dragging = False
+        self._map_picking = False
 
     def _drag_task(self, task):
         if not self._playing:
@@ -1721,15 +2754,85 @@ class CityApp(ShowBase):
                 or abs(y - self._press_y) > self._click_drag_threshold
             ):
                 self._drag_moved = True
-            if self._drag_moved:
+            # Clicks on the Free Roam minimap set GPS routes; don't orbit the cam.
+            if self._drag_moved and not self._map_picking:
                 dx = x - self.last_x
                 dy = y - self.last_y
                 self._chase_yaw_offset -= dx * 120.0
-                self._chase_height = max(0.6, min(4.0, self._chase_height + dy * 1.5))
+                pitch_min = (
+                    _CHASE_PARA_PITCH_MIN if self._parachuting else _CHASE_PITCH_MIN
+                )
+                pitch_max = (
+                    _CHASE_PARA_PITCH_MAX if self._parachuting else _CHASE_PITCH_MAX
+                )
+                self._chase_pitch = max(
+                    pitch_min,
+                    min(pitch_max, self._chase_pitch + dy * 55.0),
+                )
                 self._update_camera()
             self.last_x = x
             self.last_y = y
         return task.cont
+
+    def _clear_freeroam_route(self) -> None:
+        self._freeroam_routing = False
+        if hasattr(self, "_gps"):
+            self._gps.clear()
+        if hasattr(self, "_gps_guidance"):
+            self._gps_guidance.clear()
+        if hasattr(self, "_freeroam_dest_zone"):
+            self._freeroam_dest_zone.hide()
+
+    def _freeroam_map_click(self) -> None:
+        """Plan a road route from the player to the clicked minimap point."""
+        if not (self._playing and self._free_roam):
+            return
+        hit = self._minimap.mouse_to_world_xy()
+        if hit is None:
+            return
+        rx, ry = hit
+        # Minimap cam is in render space; GPS graph uses unscaled world locals.
+        lx = rx / _WORLD_SCALE
+        ly = ry / _WORLD_SCALE
+        dest = Vec3(lx, ly, self._road_surface_z)
+        origin = self._camera_target().getPos()
+        self._gps_guidance.set_line_color(_FREEROAM_ROUTE_COLOR)
+        path = self._gps.set_destination(origin, dest)
+        if not path:
+            self._set_gps_hud_text("No route to that spot")
+            self._gps_hud.show()
+            self._freeroam_dest_zone.hide()
+            self._freeroam_routing = False
+            return
+        snapped = self._gps.destination
+        if snapped is not None:
+            self._freeroam_dest_zone.set_pos(snapped)
+        hops = max(0, len(self._gps.remaining_waypoints) - 1)
+        self._freeroam_routing = True
+        self._set_gps_hud_text(f"ROUTE  ·  {hops} turns  ·  click map to change")
+        self._gps_hud.show()
+        # Keep the big map open so you can confirm the path, then close later with M.
+
+    def _update_freeroam_route(self, dt: float) -> None:
+        if not self._freeroam_routing:
+            return
+        target = self._camera_target()
+        self._gps.update(target.getPos())
+        self._gps_guidance.update(target, self._gps, dt=dt)
+        if self._gps.active:
+            hops = max(0, len(self._gps.remaining_waypoints) - 1)
+            self._set_gps_hud_text(f"ROUTE  ·  {hops} turns  ·  click map to change")
+            return
+        if self._gps.arrived:
+            self._set_gps_hud_text("ARRIVED")
+            self._gps_hud.show()
+            self._freeroam_dest_zone.hide()
+            self._gps_guidance.clear()
+            self._freeroam_routing = False
+            self._enforcement_flash_timer = 1.6
+            return
+        # Route cleared externally.
+        self._freeroam_routing = False
 
     def capture(self) -> None:
         for _ in range(3):

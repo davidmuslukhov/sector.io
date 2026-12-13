@@ -17,6 +17,7 @@ from panda3d.core import (
 from city.car import make_police_cruiser
 from city.gps import RoadGraph, find_path_astar
 from city.mesh import ring_sector_instance
+from city.npc_traffic import _fillet_path, _offset_polyline
 from city.traffic_lights import TrafficLightSystem
 
 # --- Tunables matching the enforcement design brief ---
@@ -33,12 +34,41 @@ _DESPAWN_DIST = 320.0
 _LANE_OFFSET = 0.38
 _MIN_GOAL_DIST = 50.0
 _REPLANS_PER_FRAME = 2
-_PURSUIT_REPLAN_INTERVAL = 0.55
+_PURSUIT_REPLAN_INTERVAL = 0.85
 _STROBE_HZ = 7.0
 _ESCAPE_BONUS = 15.0
 _LOCAL_SPEED_LIMIT = 16.0
 _ARTERIAL_SPEED_LIMIT = 18.0
 _SPEEDING_FLOOR = 22.0
+# Chase routing: stay on the graph and prefer intercepts ahead of the taxi.
+_PURSUIT_LOOKAHEAD_MIN = 18.0
+_PURSUIT_LOOKAHEAD_TIME = 1.4
+_PURSUIT_GOAL_STICK_SLACK = 28.0
+_PURSUIT_GOAL_STICK_RANGE = 60.0
+_PURSUIT_KEEP_PATH_REMAINING = 12.0
+
+# Drive feel — chase is aggressive but still steers like a car.
+_ACCEL = 14.0
+_PURSUIT_ACCEL = 22.0
+_BRAKE = 16.0
+_COAST_BRAKE = 4.0
+_SPEED_FILTER_HZ = 2.8
+_YAW_FILTER_HZ = 7.0
+_MAX_STEER_RATE = 110.0
+_LOOK_AHEAD_TIME = 0.65
+_LOOK_AHEAD_MIN = 4.0
+_LOOK_AHEAD_MAX = 14.0
+_CORNER_LOOK = 18.0
+_CORNER_SPEED_MIN = 4.5
+_PURSUIT_CORNER_FLOOR = 9.0  # don't crawl while chasing
+_CORNER_DOT_FULL = 0.985
+_CORNER_DOT_SHARP = 0.12
+_FILLET_RADIUS = 5.2
+_FILLET_SAMPLES = 10
+_LATERAL_REJOIN = 1.6
+_LATERAL_PULL = 0.26
+_LATERAL_SOFT = 0.11
+_PATH_TANGENT_BLEND = 0.36
 
 _STATE_PATROL = "PATROL"
 _STATE_PURSUIT = "PURSUIT"
@@ -72,6 +102,11 @@ class PatrolCruiser:
     node: NodePath
     state: str = _STATE_PATROL
     speed: float = _PATROL_SPEED
+    speed_cmd: float = _PATROL_SPEED
+    heading: float = 0.0
+    yaw_rate: float = 0.0
+    fwd_x: float = 0.0
+    fwd_y: float = 1.0
     lane: float = _LANE_OFFSET
     path: list[Vec3] = field(default_factory=list)
     path_nodes: list[str] = field(default_factory=list)
@@ -85,6 +120,7 @@ class PatrolCruiser:
     replan_cooldown: float = 0.0
     strobe_t: float = 0.0
     violation: str = ""
+    pursuit_goal: str = ""
     detection_ring: NodePath | None = None
     lightbar_red: Material | None = None
     lightbar_blue: Material | None = None
@@ -117,6 +153,12 @@ def _is_speeding(speed: float, on_arterial: bool) -> bool:
     limit = _ARTERIAL_SPEED_LIMIT if on_arterial else _LOCAL_SPEED_LIMIT
     abs_speed = abs(speed)
     return abs_speed > _SPEEDING_FLOOR or abs_speed > limit * 1.35
+
+
+def _heading_xy(heading_deg: float) -> tuple[float, float]:
+    """Unit forward vector for a Panda3D heading (Z-up, +Y forward)."""
+    radians = math.radians(heading_deg)
+    return -math.sin(radians), math.cos(radians)
 
 
 def _parse_grid_indices(node_id: str) -> tuple[int, int] | None:
@@ -320,6 +362,7 @@ class EnforcementManager:
             node=mesh,
             lane=lane,
             speed=_PATROL_SPEED,
+            speed_cmd=_PATROL_SPEED,
             needs_replan=True,
             lightbar_red=mesh.getPythonTag("lightbar_red_mat"),
             lightbar_blue=mesh.getPythonTag("lightbar_blue_mat"),
@@ -344,7 +387,7 @@ class EnforcementManager:
         else:
             cruiser.path_nodes = [start_id]
             self._assign_route(cruiser)
-            self._place(cruiser)
+            self._snap_to_path(cruiser)
         self._apply_lightbar(cruiser, mode="patrol")
         self.cruisers.append(cruiser)
         return True
@@ -442,17 +485,21 @@ class EnforcementManager:
         replan_budget: list[int],
     ) -> list[EnforcementEvent]:
         events: list[EnforcementEvent] = []
-        cruiser.speed = _PATROL_SPEED
         self._apply_lightbar(cruiser, mode="patrol")
 
         if cruiser.station_timer > 0.0:
             cruiser.station_timer -= dt
+            cruiser.speed = max(0.0, cruiser.speed - _BRAKE * dt)
+            cruiser.speed_cmd = cruiser.speed
+            cruiser.yaw_rate = 0.0
             if cruiser.station_timer <= 0.0:
                 cruiser.needs_replan = True
         elif cruiser.needs_replan or len(cruiser.path) < 2:
             self._try_replan(cruiser, replan_budget)
+            if not cruiser.needs_replan and len(cruiser.path) >= 2:
+                self._snap_to_path(cruiser)
         else:
-            self._advance(cruiser, dt)
+            self._drive(cruiser, dt)
 
         # Violation check inside detection radius.
         dist = math.hypot(
@@ -465,7 +512,6 @@ class EnforcementManager:
                 cruiser.violation = violation
                 cruiser.ticket_progress = 0.0
                 cruiser.escape_timer = 0.0
-                cruiser.speed = _PURSUIT_SPEED
                 cruiser.station_timer = 0.0
                 cruiser.needs_replan = True
                 self._apply_lightbar(cruiser, mode="pursuit")
@@ -490,7 +536,6 @@ class EnforcementManager:
         replan_budget: list[int],
     ) -> list[EnforcementEvent]:
         events: list[EnforcementEvent] = []
-        cruiser.speed = _PURSUIT_SPEED
         cruiser.strobe_t += dt
         self._apply_lightbar(cruiser, mode="pursuit", t=cruiser.strobe_t)
 
@@ -506,7 +551,8 @@ class EnforcementManager:
                 self._assign_pursuit_route(cruiser, player)
                 cruiser.replan_cooldown = _PURSUIT_REPLAN_INTERVAL
                 replan_budget[0] += 1
-        self._advance(cruiser, dt)
+        if len(cruiser.path) >= 2:
+            self._drive(cruiser, dt)
 
         dist = math.hypot(
             cruiser.node.getX() - player.x, cruiser.node.getY() - player.y
@@ -566,15 +612,17 @@ class EnforcementManager:
         replan_budget: list[int],
     ) -> list[EnforcementEvent]:
         cruiser.cooldown_timer -= dt
-        cruiser.speed = _PATROL_SPEED
         self._apply_lightbar(cruiser, mode="cooldown")
         if cruiser.needs_replan or len(cruiser.path) < 2:
             self._try_replan(cruiser, replan_budget)
+            if not cruiser.needs_replan and len(cruiser.path) >= 2:
+                self._snap_to_path(cruiser)
         else:
-            self._advance(cruiser, dt)
+            self._drive(cruiser, dt)
         if cruiser.cooldown_timer <= 0.0:
             cruiser.state = _STATE_PATROL
             cruiser.violation = ""
+            cruiser.pursuit_goal = ""
             cruiser.ticket_progress = 0.0
             cruiser.escape_timer = 0.0
             self._apply_lightbar(cruiser, mode="patrol")
@@ -585,7 +633,7 @@ class EnforcementManager:
         cruiser.cooldown_timer = _COOLDOWN_TIME
         cruiser.ticket_progress = 0.0
         cruiser.escape_timer = 0.0
-        cruiser.speed = _PATROL_SPEED
+        cruiser.pursuit_goal = ""
         cruiser.needs_replan = True
         self._apply_lightbar(cruiser, mode="cooldown")
 
@@ -605,7 +653,7 @@ class EnforcementManager:
         return ""
 
     # ------------------------------------------------------------------
-    # Routing / placement (mirrors NpcTraffic)
+    # Routing / placement (filleted path + pure-pursuit, mirrors NpcTraffic)
     # ------------------------------------------------------------------
 
     def _assign_route(self, cruiser: PatrolCruiser) -> None:
@@ -624,34 +672,202 @@ class EnforcementManager:
         if len(node_path) < 2:
             cruiser.needs_replan = True
             return
-        cruiser.path = [Vec3(self._graph.nodes[nid]) for nid in node_path]
         cruiser.path_nodes = node_path
-        cruiser.seg_i = 0
-        cruiser.dist = 0.0
+        self._rebuild_drive_path(cruiser)
+        self._project_progress(cruiser, cruiser.node.getX(), cruiser.node.getY())
         cruiser.needs_replan = False
 
     def _assign_pursuit_route(
         self, cruiser: PatrolCruiser, player: PlayerDriveState
     ) -> None:
-        start_id = self._graph.nearest_node(cruiser.node.getPos())
-        goal_id = self._graph.nearest_node(Vec3(player.x, player.y, self._surface_z))
+        """Route along the street graph toward an intercept ahead of the taxi.
+
+        Avoids the old nearest-node thrash (and random neighbor fan-out) that
+        made pursuits look like off-road wandering.
+        """
+        goal_id = self._pursuit_goal_node(player, cruiser.pursuit_goal)
+
+        # Keep the current road path when it still leads through the chase goal.
+        if (
+            not cruiser.needs_replan
+            and len(cruiser.path) >= 2
+            and len(cruiser.path_nodes) >= 2
+            and self._remaining_path(cruiser) > _PURSUIT_KEEP_PATH_REMAINING
+            and goal_id in cruiser.path_nodes
+        ):
+            cruiser.pursuit_goal = goal_id
+            return
+
+        start_id = self._pursuit_start_node(cruiser)
         if start_id == goal_id:
-            # Player is on the same node — fan out toward a neighbor then re-home.
-            neighbors = list(self._graph.neighbors(start_id))
-            if neighbors:
-                goal_id = neighbors[self._rng.randrange(len(neighbors))][0]
-            else:
+            alt = self._best_pursuit_neighbor(start_id, player)
+            if alt is None:
                 cruiser.needs_replan = True
                 return
+            goal_id = alt
+
         node_path = find_path_astar(self._graph, start_id, goal_id)
         if len(node_path) < 2:
             cruiser.needs_replan = True
             return
-        cruiser.path = [Vec3(self._graph.nodes[nid]) for nid in node_path]
+        # Keep world pose; only retarget the path under the wheels.
+        px, py = cruiser.node.getX(), cruiser.node.getY()
         cruiser.path_nodes = node_path
-        cruiser.seg_i = 0
-        cruiser.dist = 0.0
+        cruiser.pursuit_goal = goal_id
+        self._rebuild_drive_path(cruiser)
+        self._project_progress(cruiser, px, py)
         cruiser.needs_replan = False
+
+    def _pursuit_start_node(self, cruiser: PatrolCruiser) -> str:
+        """Intersection to begin A* from — prefer one already ahead on-route."""
+        pos = cruiser.node.getPos()
+        nearest = self._graph.nearest_node(pos)
+        if len(cruiser.path_nodes) < 2:
+            return nearest
+        hx, hy = cruiser.fwd_x, cruiser.fwd_y
+        best_id: str | None = None
+        best_ahead = 3.0
+        for nid in cruiser.path_nodes:
+            node = self._graph.nodes[nid]
+            dx = node.x - pos.x
+            dy = node.y - pos.y
+            if math.hypot(dx, dy) < 3.0:
+                continue
+            ahead = dx * hx + dy * hy
+            if ahead > best_ahead:
+                best_ahead = ahead
+                best_id = nid
+        return best_id if best_id is not None else nearest
+
+    def _pursuit_goal_node(
+        self, player: PlayerDriveState, current_goal: str = ""
+    ) -> str:
+        """Pick a road-graph intercept: prefer the street the taxi is on/heading to."""
+        immediate = self._graph.nearest_node(
+            Vec3(player.x, player.y, self._surface_z)
+        )
+        ahead = self._ahead_road_node(player) or immediate
+
+        hx, hy = _heading_xy(player.heading)
+        look = max(_PURSUIT_LOOKAHEAD_MIN, abs(player.speed) * _PURSUIT_LOOKAHEAD_TIME)
+        predicted = self._graph.closest_point_on_roads(
+            Vec3(player.x + hx * look, player.y + hy * look, self._surface_z)
+        )
+        intercept = self._graph.nearest_node(predicted)
+
+        if abs(player.speed) > 3.0:
+            goal = ahead if ahead != immediate else intercept
+        else:
+            goal = immediate
+
+        # Hysteresis so the chase does not flip-flop every replan tick.
+        if current_goal and current_goal in self._graph.nodes:
+            cur = self._graph.nodes[current_goal]
+            new = self._graph.nodes[goal]
+            d_cur = math.hypot(cur.x - player.x, cur.y - player.y)
+            d_new = math.hypot(new.x - player.x, new.y - player.y)
+            if (
+                d_cur <= _PURSUIT_GOAL_STICK_RANGE
+                and d_cur <= d_new + _PURSUIT_GOAL_STICK_SLACK
+            ):
+                return current_goal
+        return goal
+
+    def _ahead_road_node(self, player: PlayerDriveState) -> str | None:
+        """Endpoint of the player's current road segment they are driving toward."""
+        edge = self._nearest_undirected_edge(player.x, player.y)
+        if edge is None:
+            return None
+        a_id, b_id = edge
+        a = self._graph.nodes[a_id]
+        b = self._graph.nodes[b_id]
+        hx, hy = _heading_xy(player.heading)
+        score_a = (a.x - player.x) * hx + (a.y - player.y) * hy
+        score_b = (b.x - player.x) * hx + (b.y - player.y) * hy
+        if score_a >= score_b and score_a > -2.0:
+            return a_id
+        if score_b > -2.0:
+            return b_id
+        return None
+
+    def _nearest_undirected_edge(
+        self, x: float, y: float
+    ) -> tuple[str, str] | None:
+        best: tuple[str, str] | None = None
+        best_d2 = float("inf")
+        seen: set[tuple[str, str]] = set()
+        for a_id, neighbors in self._graph.edges.items():
+            pa = self._graph.nodes[a_id]
+            for b_id, _cost in neighbors:
+                key = (a_id, b_id) if a_id < b_id else (b_id, a_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                pb = self._graph.nodes[b_id]
+                abx = pb.x - pa.x
+                aby = pb.y - pa.y
+                ab_len2 = abx * abx + aby * aby
+                if ab_len2 < 1e-8:
+                    continue
+                t = ((x - pa.x) * abx + (y - pa.y) * aby) / ab_len2
+                t = max(0.0, min(1.0, t))
+                dx = pa.x + abx * t - x
+                dy = pa.y + aby * t - y
+                d2 = dx * dx + dy * dy
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best = (a_id, b_id)
+        return best
+
+    def _best_pursuit_neighbor(
+        self, start_id: str, player: PlayerDriveState
+    ) -> str | None:
+        """When already on the goal node, extend along the road toward the taxi."""
+        neighbors = list(self._graph.neighbors(start_id))
+        if not neighbors:
+            return None
+        start = self._graph.nodes[start_id]
+        hx, hy = _heading_xy(player.heading)
+        to_player_x = player.x - start.x
+        to_player_y = player.y - start.y
+        to_len = math.hypot(to_player_x, to_player_y)
+        if to_len > 1e-4:
+            to_player_x /= to_len
+            to_player_y /= to_len
+        else:
+            to_player_x, to_player_y = hx, hy
+
+        best_id: str | None = None
+        best_score = -1e9
+        for nid, _cost in neighbors:
+            node = self._graph.nodes[nid]
+            dx = node.x - start.x
+            dy = node.y - start.y
+            dist = math.hypot(dx, dy)
+            if dist < 1e-4:
+                continue
+            dx /= dist
+            dy /= dist
+            # Bias toward the taxi, with a bit of the taxi's heading for intercepts.
+            score = dx * to_player_x + dy * to_player_y
+            score += 0.35 * (dx * hx + dy * hy)
+            if score > best_score:
+                best_score = score
+                best_id = nid
+        return best_id
+
+    def _rebuild_drive_path(self, cruiser: PatrolCruiser) -> None:
+        if len(cruiser.path_nodes) < 2:
+            cruiser.path = []
+            cruiser.seg_i = 0
+            cruiser.dist = 0.0
+            return
+        centerline = [Vec3(self._graph.nodes[nid]) for nid in cruiser.path_nodes]
+        filleted = _fillet_path(centerline, _FILLET_RADIUS, _FILLET_SAMPLES)
+        cruiser.path = _offset_polyline(filleted, cruiser.lane)
+        if cruiser.seg_i >= max(0, len(cruiser.path) - 1):
+            cruiser.seg_i = max(0, len(cruiser.path) - 2)
+            cruiser.dist = 0.0
 
     def _pick_goal(self, start_id: str) -> str | None:
         start = self._graph.nodes[start_id]
@@ -666,8 +882,191 @@ class EnforcementManager:
         others = [n for n in self._node_ids if n != start_id]
         return self._rng.choice(others) if others else None
 
-    def _advance(self, cruiser: PatrolCruiser, dt: float) -> None:
-        remaining = cruiser.speed * dt
+    def _drive(self, cruiser: PatrolCruiser, dt: float) -> None:
+        cruise = (
+            _PURSUIT_SPEED
+            if cruiser.state == _STATE_PURSUIT
+            else _PATROL_SPEED
+        )
+        corner_cap = self._corner_speed_cap(cruiser)
+        if cruiser.state == _STATE_PURSUIT:
+            corner_cap = max(corner_cap, _PURSUIT_CORNER_FLOOR)
+        end_cap = self._path_end_speed_cap(cruiser)
+        target = min(cruise, corner_cap, end_cap)
+
+        blend = 1.0 - math.exp(-_SPEED_FILTER_HZ * dt)
+        cruiser.speed_cmd += (target - cruiser.speed_cmd) * blend
+        cmd = cruiser.speed_cmd
+
+        if cruiser.speed < cmd:
+            accel = (
+                _PURSUIT_ACCEL
+                if cruiser.state == _STATE_PURSUIT
+                else _ACCEL
+            )
+            gap_up = cmd - cruiser.speed
+            if gap_up < 3.0:
+                accel *= max(0.3, gap_up / 3.0)
+            cruiser.speed = min(cmd, cruiser.speed + accel * dt)
+        elif cruiser.speed > cmd:
+            gap = cruiser.speed - cmd
+            brake = (
+                _COAST_BRAKE + (_BRAKE - _COAST_BRAKE) * min(1.0, gap / 2.5)
+                if gap < 2.5
+                else _BRAKE
+            )
+            cruiser.speed = max(cmd, cruiser.speed - brake * dt)
+
+        self._integrate_bicycle(cruiser, dt)
+
+    def _corner_speed_cap(self, cruiser: PatrolCruiser) -> float:
+        d0 = self._path_dir_at(cruiser, 0.0)
+        if d0 is None:
+            return (
+                _PURSUIT_SPEED
+                if cruiser.state == _STATE_PURSUIT
+                else _PATROL_SPEED
+            )
+        cruise = (
+            _PURSUIT_SPEED
+            if cruiser.state == _STATE_PURSUIT
+            else _PATROL_SPEED
+        )
+        worst_dot = 1.0
+        for ahead in (3.5, 6.0, 9.0, 12.0, _CORNER_LOOK):
+            d1 = self._path_dir_at(cruiser, ahead)
+            if d1 is None:
+                break
+            dot = max(-1.0, min(1.0, d0[0] * d1[0] + d0[1] * d1[1]))
+            weight = 1.0 - 0.28 * (ahead / _CORNER_LOOK)
+            worst_dot = min(worst_dot, 1.0 - (1.0 - dot) * weight)
+        if worst_dot >= _CORNER_DOT_FULL:
+            return cruise
+        floor = (
+            _PURSUIT_CORNER_FLOOR
+            if cruiser.state == _STATE_PURSUIT
+            else _CORNER_SPEED_MIN
+        )
+        if worst_dot <= _CORNER_DOT_SHARP:
+            return floor
+        t = (worst_dot - _CORNER_DOT_SHARP) / (
+            _CORNER_DOT_FULL - _CORNER_DOT_SHARP
+        )
+        t = t * t * (3.0 - 2.0 * t)
+        return floor + (cruise - floor) * t
+
+    def _path_end_speed_cap(self, cruiser: PatrolCruiser) -> float:
+        remaining = self._remaining_path(cruiser)
+        cruise = (
+            _PURSUIT_SPEED
+            if cruiser.state == _STATE_PURSUIT
+            else _PATROL_SPEED
+        )
+        if remaining > 10.0:
+            return cruise
+        if remaining < 1.0:
+            return _CORNER_SPEED_MIN * 0.5
+        return max(_CORNER_SPEED_MIN, cruise * (remaining / 10.0))
+
+    def _remaining_path(self, cruiser: PatrolCruiser) -> float:
+        if len(cruiser.path) < 2 or cruiser.seg_i >= len(cruiser.path) - 1:
+            return 0.0
+        a = cruiser.path[cruiser.seg_i]
+        b = cruiser.path[cruiser.seg_i + 1]
+        remaining = max(0.0, math.hypot(b.x - a.x, b.y - a.y) - cruiser.dist)
+        for i in range(cruiser.seg_i + 1, len(cruiser.path) - 1):
+            p0 = cruiser.path[i]
+            p1 = cruiser.path[i + 1]
+            remaining += math.hypot(p1.x - p0.x, p1.y - p0.y)
+        return remaining
+
+    def _snap_to_path(self, cruiser: PatrolCruiser) -> None:
+        if len(cruiser.path) < 2:
+            return
+        cx, cy, fx, fy = self._path_pose(cruiser)
+        cruiser.fwd_x, cruiser.fwd_y = fx, fy
+        cruiser.heading = math.degrees(math.atan2(-fx, fy))
+        cruiser.yaw_rate = 0.0
+        cruiser.node.setPos(cx, cy, self._surface_z)
+        cruiser.node.setH(cruiser.heading)
+
+    def _integrate_bicycle(self, cruiser: PatrolCruiser, dt: float) -> None:
+        if len(cruiser.path) < 2:
+            return
+
+        turn_boost = 1.0 + min(0.4, abs(cruiser.yaw_rate) / _MAX_STEER_RATE)
+        look_ahead = max(
+            _LOOK_AHEAD_MIN,
+            min(
+                _LOOK_AHEAD_MAX,
+                max(cruiser.speed, 1.0) * _LOOK_AHEAD_TIME * turn_boost,
+            ),
+        )
+        look = self._sample_path_point(cruiser, look_ahead)
+        if look is None:
+            return
+
+        px = cruiser.node.getX()
+        py = cruiser.node.getY()
+        dx = look.x - px
+        dy = look.y - py
+        ld2 = dx * dx + dy * dy
+        if ld2 > 1e-8:
+            chase = math.degrees(math.atan2(-dx, dy))
+            _tx, _ty, tfx, tfy = self._path_pose(cruiser)
+            tangent = math.degrees(math.atan2(-tfx, tfy))
+            desired = _lerp_angle(chase, tangent, _PATH_TANGENT_BLEND)
+            alpha = math.radians(_angle_delta(cruiser.heading, desired))
+            alpha = max(-math.radians(55.0), min(math.radians(55.0), alpha))
+            curvature = 2.0 * math.sin(alpha) / math.sqrt(ld2)
+        else:
+            curvature = 0.0
+
+        target_yaw = math.degrees(cruiser.speed * curvature)
+        target_yaw = max(-_MAX_STEER_RATE, min(_MAX_STEER_RATE, target_yaw))
+        if cruiser.speed < 2.5 and abs(target_yaw) < 8.0 and abs(curvature) > 0.02:
+            target_yaw = math.copysign(max(abs(target_yaw), 20.0), target_yaw)
+
+        yaw_blend = 1.0 - math.exp(-_YAW_FILTER_HZ * dt)
+        cruiser.yaw_rate += (target_yaw - cruiser.yaw_rate) * yaw_blend
+        cruiser.heading = (cruiser.heading + cruiser.yaw_rate * dt) % 360.0
+
+        hx = -math.sin(math.radians(cruiser.heading))
+        hy = math.cos(math.radians(cruiser.heading))
+        cruiser.fwd_x, cruiser.fwd_y = hx, hy
+
+        travel = cruiser.speed * dt
+        nx = px + hx * travel
+        ny = py + hy * travel
+
+        path_x, path_y, _sfx, _sfy = self._path_pose(cruiser)
+        ex = path_x - nx
+        ey = path_y - ny
+        err = math.hypot(ex, ey)
+        if err > 0.06:
+            soft = 1.0 - math.exp(-2.4 * dt)
+            t = min(1.0, err / _LATERAL_REJOIN)
+            strength = _LATERAL_SOFT + (_LATERAL_PULL - _LATERAL_SOFT) * (t * t)
+            nx += ex * soft * strength
+            ny += ey * soft * strength
+        if err > _LATERAL_REJOIN:
+            self._project_progress(cruiser, nx, ny)
+        else:
+            self._advance_path(cruiser, travel)
+
+        cruiser.node.setPos(nx, ny, self._surface_z)
+        cruiser.node.setH(cruiser.heading)
+
+        if cruiser.seg_i >= len(cruiser.path) - 1:
+            cruiser.needs_replan = True
+            end = cruiser.path[-1]
+            cruiser.node.setPos(end.x, end.y, self._surface_z)
+            cruiser.speed = max(0.0, cruiser.speed * 0.4)
+            cruiser.speed_cmd = cruiser.speed
+            cruiser.yaw_rate = 0.0
+
+    def _advance_path(self, cruiser: PatrolCruiser, travel: float) -> None:
+        remaining = travel
         while remaining > 0.0 and cruiser.seg_i < len(cruiser.path) - 1:
             a = cruiser.path[cruiser.seg_i]
             b = cruiser.path[cruiser.seg_i + 1]
@@ -684,16 +1083,67 @@ class EnforcementManager:
                 remaining -= left
                 cruiser.seg_i += 1
                 cruiser.dist = 0.0
-        if cruiser.seg_i >= len(cruiser.path) - 1:
-            cruiser.needs_replan = True
-            end = cruiser.path[-1]
-            cruiser.node.setPos(end.x + cruiser.lane, end.y, self._surface_z)
-            return
-        self._place(cruiser)
 
-    def _place(self, cruiser: PatrolCruiser) -> None:
+    def _project_progress(self, cruiser: PatrolCruiser, x: float, y: float) -> None:
         if len(cruiser.path) < 2:
             return
+        best_i = 0
+        best_dist = 0.0
+        best_d2 = 1e30
+        start = max(0, cruiser.seg_i - 4)
+        end = min(len(cruiser.path) - 1, cruiser.seg_i + 14)
+        for lo, hi in ((start, end), (0, len(cruiser.path) - 1)):
+            for i in range(lo, hi):
+                a = cruiser.path[i]
+                b = cruiser.path[i + 1]
+                abx = b.x - a.x
+                aby = b.y - a.y
+                ab_len2 = abx * abx + aby * aby
+                if ab_len2 < 1e-8:
+                    continue
+                t = ((x - a.x) * abx + (y - a.y) * aby) / ab_len2
+                t = max(0.0, min(1.0, t))
+                px = a.x + abx * t
+                py = a.y + aby * t
+                d2 = (px - x) * (px - x) + (py - y) * (py - y)
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_i = i
+                    best_dist = t * math.sqrt(ab_len2)
+            if best_d2 < _LATERAL_REJOIN * _LATERAL_REJOIN * 4.0:
+                break
+        cruiser.seg_i = best_i
+        cruiser.dist = best_dist
+
+    def _sample_path_point(self, cruiser: PatrolCruiser, ahead: float) -> Vec3 | None:
+        if len(cruiser.path) < 2:
+            return None
+        i = cruiser.seg_i
+        dist = cruiser.dist + ahead
+        while i < len(cruiser.path) - 1:
+            a = cruiser.path[i]
+            b = cruiser.path[i + 1]
+            seg_len = math.hypot(b.x - a.x, b.y - a.y)
+            if seg_len < 1e-4:
+                i += 1
+                continue
+            if dist <= seg_len:
+                t = dist / seg_len
+                return Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z)
+            dist -= seg_len
+            i += 1
+        return Vec3(cruiser.path[-1])
+
+    def _path_pose(
+        self, cruiser: PatrolCruiser
+    ) -> tuple[float, float, float, float]:
+        if len(cruiser.path) < 2:
+            return (
+                cruiser.node.getX(),
+                cruiser.node.getY(),
+                cruiser.fwd_x,
+                cruiser.fwd_y,
+            )
         i = min(cruiser.seg_i, len(cruiser.path) - 2)
         a = cruiser.path[i]
         b = cruiser.path[i + 1]
@@ -701,19 +1151,34 @@ class EnforcementManager:
         dy = b.y - a.y
         seg_len = math.hypot(dx, dy)
         if seg_len < 1e-4:
-            px, py = a.x, a.y
-            heading = cruiser.node.getH()
-        else:
-            t = max(0.0, min(1.0, cruiser.dist / seg_len))
-            px = a.x + dx * t
-            py = a.y + dy * t
-            nx = -dy / seg_len
-            ny = dx / seg_len
-            px += nx * cruiser.lane
-            py += ny * cruiser.lane
-            heading = math.degrees(math.atan2(-dx, dy))
-        cruiser.node.setPos(px, py, self._surface_z)
-        cruiser.node.setH(heading)
+            return a.x, a.y, cruiser.fwd_x, cruiser.fwd_y
+        t = max(0.0, min(1.0, cruiser.dist / seg_len))
+        return a.x + dx * t, a.y + dy * t, dx / seg_len, dy / seg_len
+
+    def _path_dir_at(
+        self, cruiser: PatrolCruiser, ahead: float
+    ) -> tuple[float, float] | None:
+        if len(cruiser.path) < 2:
+            return None
+        i = cruiser.seg_i
+        dist = cruiser.dist + ahead
+        while i < len(cruiser.path) - 1:
+            a = cruiser.path[i]
+            b = cruiser.path[i + 1]
+            seg_len = math.hypot(b.x - a.x, b.y - a.y)
+            if seg_len < 1e-4:
+                i += 1
+                continue
+            if dist <= seg_len:
+                return (b.x - a.x) / seg_len, (b.y - a.y) / seg_len
+            dist -= seg_len
+            i += 1
+        a = cruiser.path[-2]
+        b = cruiser.path[-1]
+        seg_len = math.hypot(b.x - a.x, b.y - a.y)
+        if seg_len < 1e-4:
+            return cruiser.fwd_x, cruiser.fwd_y
+        return (b.x - a.x) / seg_len, (b.y - a.y) / seg_len
 
     def _sync_ring(self, cruiser: PatrolCruiser) -> None:
         ring = cruiser.detection_ring
@@ -761,6 +1226,14 @@ class EnforcementManager:
             cruiser.glow_red_node.setColorScale(1, 1, 1, 0.12)
         if cruiser.glow_blue_node is not None:
             cruiser.glow_blue_node.setColorScale(1, 1, 1, 0.12)
+
+
+def _angle_delta(from_deg: float, to_deg: float) -> float:
+    return (to_deg - from_deg + 180.0) % 360.0 - 180.0
+
+
+def _lerp_angle(a_deg: float, b_deg: float, t: float) -> float:
+    return (a_deg + _angle_delta(a_deg, b_deg) * t) % 360.0
 
 
 __all__ = [

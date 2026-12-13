@@ -48,6 +48,7 @@ def build_downtown(
     surface_z: float,
     blocks: int = _DOWNTOWN_BLOCKS,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> NodePath:
     """Fill the centred ``blocks``×``blocks`` lawn cells with highrises."""
     n_cells = len(road_centers) - 1
@@ -81,6 +82,7 @@ def build_downtown(
                 surface_z,
                 dist_from_core=dist,
                 colliders=colliders,
+                loot_sites=loot_sites,
             )
             block.flattenStrong()
     return root
@@ -97,6 +99,7 @@ def _fill_block(
     *,
     dist_from_core: float,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     inset = 0.55
     x0 += inset
@@ -133,6 +136,7 @@ def _fill_block(
             surface_z,
             rng,
             colliders=colliders,
+            loot_sites=loot_sites,
         )
 
 
@@ -191,6 +195,7 @@ def _highrise(
     rng: random.Random,
     *,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     facade = building_material(rng.choice(_FACADES))
     podium_mat = building_material(rng.choice(_PODIUM))
@@ -210,6 +215,8 @@ def _highrise(
     podium.setMaterial(podium_mat, 1)
     if colliders is not None:
         colliders.add_box(x, y, sx + 0.35, sy + 0.35)
+    if loot_sites is not None:
+        loot_sites.append((x, y, sx + 0.35, sy + 0.35))
 
     lobby_h = min(2.6, podium_h - 0.6)
     if lobby_h > 1.2:

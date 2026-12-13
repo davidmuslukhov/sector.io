@@ -32,23 +32,26 @@ _LANE_OFFSET = 0.38
 _DRIVE_LANE = -_LANE_OFFSET
 
 # Drive feel — accel / cornering / look-ahead.
-_ACCEL = 7.5
-_BRAKE = 11.0
-_COAST_BRAKE = 3.5
-_GREEN_LAUNCH_ACCEL = 9.5
-_SPEED_FILTER_HZ = 3.5
-_MAX_STEER_RATE = 120.0  # deg/s
-_LOOK_AHEAD_TIME = 0.55
-_LOOK_AHEAD_MIN = 3.5
-_LOOK_AHEAD_MAX = 9.0
-_CORNER_LOOK = 14.0
-_CORNER_SPEED_MIN = 4.2
-_CORNER_DOT_FULL = 0.98
-_CORNER_DOT_SHARP = 0.15
-_FILLET_RADIUS = 3.5
-_FILLET_SAMPLES = 7
-_LATERAL_REJOIN = 1.2
-_LATERAL_PULL = 0.35  # fraction of error blended when rejoining
+_ACCEL = 6.0
+_BRAKE = 9.5
+_COAST_BRAKE = 2.4
+_GREEN_LAUNCH_ACCEL = 7.5
+_SPEED_FILTER_HZ = 2.2
+_YAW_FILTER_HZ = 6.0  # softens chase-point heading hops
+_MAX_STEER_RATE = 95.0  # deg/s
+_LOOK_AHEAD_TIME = 0.72
+_LOOK_AHEAD_MIN = 4.5
+_LOOK_AHEAD_MAX = 12.0
+_CORNER_LOOK = 16.0
+_CORNER_SPEED_MIN = 3.8
+_CORNER_DOT_FULL = 0.985
+_CORNER_DOT_SHARP = 0.12
+_FILLET_RADIUS = 5.2
+_FILLET_SAMPLES = 10
+_LATERAL_REJOIN = 1.6
+_LATERAL_PULL = 0.25  # soft path rejoin (avoid sliding onto rails)
+_LATERAL_SOFT = 0.10  # continuous mild correction while on path
+_PATH_TANGENT_BLEND = 0.38  # mix path tangent into pursuit heading
 
 # Car-following (time headway + closing penalty).
 _FOLLOW_MIN_GAP = 2.0
@@ -56,7 +59,10 @@ _FOLLOW_TIME_GAP = 0.45
 _FOLLOW_RANGE = 12.0
 _FOLLOW_LATERAL = 0.85  # tighter than opposite-lane spacing (~0.76)
 _PLAYER_FOLLOW_LATERAL = 1.35
+_PLANE_FOLLOW_LATERAL = 3.2  # wingbox is wide; keep clear on taxiways / roads
 _FOLLOW_HEADING_TOL = 50.0  # ignore oncoming / cross traffic as "leaders"
+# (x, y, speed, heading_or_None, radius)
+Hazard = tuple[float, float, float, float | None, float]
 _JUNCTION_CLEAR_SPEED = 9.0  # don't crawl through the box
 _CONFLICT_HOLD_DIST = 7.5  # wait before entering if cross-traffic is inside
 # Road-type cruise bases (scaled by each car's personality).
@@ -83,6 +89,7 @@ class NpcCar:
     speed: float = 0.0
     speed_cmd: float = 0.0
     heading: float = 0.0
+    yaw_rate: float = 0.0  # deg/s, filtered
     fwd_x: float = 0.0
     fwd_y: float = 1.0
     path: list[Vec3] = field(default_factory=list)
@@ -124,7 +131,10 @@ class NpcTraffic:
         self._player_x = 0.0
         self._player_y = 0.0
         self._player_speed = 0.0
+        self._player_heading: float | None = None
+        self._player_radius = 0.0
         self._have_player = False
+        self._hazards: list[Hazard] = []
 
         n = max(0, min(count, len(self._node_ids)))
         for i in range(n):
@@ -158,6 +168,9 @@ class NpcTraffic:
         player_x: float | None = None,
         player_y: float | None = None,
         player_speed: float = 0.0,
+        player_heading: float | None = None,
+        player_radius: float = 0.0,
+        hazards: list[Hazard] | None = None,
     ) -> None:
         if dt <= 0.0 or not self.cars:
             return
@@ -166,6 +179,12 @@ class NpcTraffic:
             self._player_x = float(player_x)
             self._player_y = float(player_y)
             self._player_speed = float(player_speed)
+            self._player_heading = player_heading
+            self._player_radius = max(0.0, float(player_radius))
+        else:
+            self._player_heading = None
+            self._player_radius = 0.0
+        self._hazards = list(hazards) if hazards else []
 
         # Snapshot poses once so following-distance checks stay stable this frame.
         poses = [
@@ -213,19 +232,22 @@ class NpcTraffic:
         x: float,
         y: float,
         radius: float,
+        *,
+        npc_radius: float | None = None,
     ) -> tuple[float, float]:
         """Nudge the player out of overlapping NPC circles (NPCs stay on path)."""
-        r2 = (radius * 2.0) ** 2
+        other_r = radius if npc_radius is None else npc_radius
         for car in self.cars:
             cx = car.node.getX()
             cy = car.node.getY()
             dx = x - cx
             dy = y - cy
             d2 = dx * dx + dy * dy
-            if d2 >= r2 or d2 < 1e-8:
+            min_dist = radius + other_r
+            if d2 >= min_dist * min_dist or d2 < 1e-8:
                 continue
             d = math.sqrt(d2)
-            overlap = radius * 2.0 - d
+            overlap = min_dist - d
             x += (dx / d) * overlap
             y += (dy / d) * overlap
         return x, y
@@ -338,15 +360,24 @@ class NpcTraffic:
         prev_speed = car.speed
         if car.speed < cmd:
             accel = _ACCEL
-            if cmd >= car.cruise_speed * 0.55 and car.speed < 3.0:
-                accel = _GREEN_LAUNCH_ACCEL
+            # Soft launch ramp: peak thrust mid-pullaway, ease near cruise.
+            if car.speed < 4.0 and cmd >= car.cruise_speed * 0.45:
+                launch_t = car.speed / 4.0
+                accel = _ACCEL + (_GREEN_LAUNCH_ACCEL - _ACCEL) * (1.0 - launch_t)
+            # Bleed accel as we approach the commanded speed.
+            gap_up = cmd - car.speed
+            if gap_up < 2.0:
+                accel *= max(0.35, gap_up / 2.0)
             car.speed = min(cmd, car.speed + accel * dt)
             car.braking = False
         elif car.speed > cmd:
             gap = car.speed - cmd
-            brake = _COAST_BRAKE if gap < 1.2 else _BRAKE
+            if gap < 2.0:
+                brake = _COAST_BRAKE + (_BRAKE - _COAST_BRAKE) * (gap / 2.0)
+            else:
+                brake = _BRAKE
             car.speed = max(cmd, car.speed - brake * dt)
-            car.braking = car.speed < prev_speed - 0.05 or cmd < prev_speed - 1.0
+            car.braking = car.speed < prev_speed - 0.08 or cmd < prev_speed - 1.2
         else:
             car.braking = False
 
@@ -448,12 +479,14 @@ class NpcTraffic:
         if d0 is None:
             return car.cruise_speed
         worst_dot = 1.0
-        for ahead in (4.0, 7.0, 10.0, _CORNER_LOOK):
+        # Sample denser and farther so braking starts early on wide fillets.
+        for ahead in (3.0, 5.5, 8.0, 11.0, _CORNER_LOOK):
             d1 = self._path_dir_at(car, ahead)
             if d1 is None:
                 break
             dot = max(-1.0, min(1.0, d0[0] * d1[0] + d0[1] * d1[1]))
-            weight = 1.0 - 0.35 * (ahead / _CORNER_LOOK)
+            # Near corners weigh more; far ones still pull cruise down gently.
+            weight = 1.0 - 0.28 * (ahead / _CORNER_LOOK)
             worst_dot = min(worst_dot, 1.0 - (1.0 - dot) * weight)
 
         if worst_dot >= _CORNER_DOT_FULL:
@@ -463,6 +496,8 @@ class NpcTraffic:
         t = (worst_dot - _CORNER_DOT_SHARP) / (
             _CORNER_DOT_FULL - _CORNER_DOT_SHARP
         )
+        # Ease-in so approach feels like coasting into the bend, not a cliff.
+        t = t * t * (3.0 - 2.0 * t)
         return _CORNER_SPEED_MIN + (car.cruise_speed - _CORNER_SPEED_MIN) * t
 
     def _path_end_speed_cap(self, car: NpcCar) -> float:
@@ -509,15 +544,19 @@ class NpcTraffic:
             o_speed: float,
             o_heading: float | None,
             lateral_lim: float,
+            *,
+            body_radius: float = 0.0,
+            follow_range: float = _FOLLOW_RANGE,
         ) -> None:
             nonlocal best
             dx = ox - cx
             dy = oy - cy
-            ahead = dx * hx + dy * hy
-            if ahead < 0.35 or ahead > _FOLLOW_RANGE:
+            # Measure to the near side of a fat body (plane wingbox / long sedan).
+            ahead = dx * hx + dy * hy - body_radius
+            if ahead < 0.35 or ahead > follow_range:
                 return
             lateral = abs(-dy * hx + dx * hy)
-            if lateral > lateral_lim:
+            if lateral > lateral_lim + body_radius * 0.35:
                 return
             # Critical: oncoming / cross traffic used to register as "ahead"
             # near intersections (lane spacing < old lateral limit) and freeze queues.
@@ -527,20 +566,23 @@ class NpcTraffic:
             elif clearing and ahead > _FOLLOW_MIN_GAP * 1.25:
                 return
 
-            desired_gap = _FOLLOW_MIN_GAP + max(0.0, car.speed) * _FOLLOW_TIME_GAP
+            desired_gap = (
+                _FOLLOW_MIN_GAP
+                + body_radius
+                + max(0.0, car.speed) * _FOLLOW_TIME_GAP
+            )
             closing = car.speed - max(0.0, o_speed)
             if closing > 0.5:
                 desired_gap += closing * 0.55
-            if ahead <= _FOLLOW_MIN_GAP * 0.75:
+            stop_gap = (_FOLLOW_MIN_GAP + body_radius) * 0.75
+            if ahead <= stop_gap:
                 best = 0.0
                 return
             if ahead >= desired_gap:
                 return
 
             # Tight gap: track leader with a floor so green waves actually move.
-            t = (ahead - _FOLLOW_MIN_GAP * 0.75) / max(
-                1e-3, desired_gap - _FOLLOW_MIN_GAP * 0.75
-            )
+            t = (ahead - stop_gap) / max(1e-3, desired_gap - stop_gap)
             t = max(0.0, min(1.0, t))
             leader = max(0.0, o_speed)
             capped = leader + (car.cruise_speed - leader) * (0.2 + 0.65 * t)
@@ -557,13 +599,38 @@ class NpcTraffic:
             consider(ox, oy, ospeed, oh, _FOLLOW_LATERAL)
 
         if self._have_player:
-            # Player heading unknown here — require them to sit in our lane cone.
+            lateral = (
+                _PLANE_FOLLOW_LATERAL
+                if self._player_radius >= 1.6
+                else _PLAYER_FOLLOW_LATERAL
+            )
+            follow_range = (
+                _FOLLOW_RANGE + self._player_radius * 2.0
+                if self._player_radius >= 1.6
+                else _FOLLOW_RANGE
+            )
             consider(
                 self._player_x,
                 self._player_y,
                 abs(self._player_speed),
-                None,
-                _PLAYER_FOLLOW_LATERAL,
+                self._player_heading,
+                lateral,
+                body_radius=self._player_radius,
+                follow_range=follow_range,
+            )
+
+        for hx_, hy_, hspeed, hheading, hradius in self._hazards:
+            lateral = (
+                _PLANE_FOLLOW_LATERAL if hradius >= 1.6 else _PLAYER_FOLLOW_LATERAL
+            )
+            consider(
+                hx_,
+                hy_,
+                abs(hspeed),
+                hheading,
+                lateral,
+                body_radius=hradius,
+                follow_range=_FOLLOW_RANGE + hradius * 2.0,
             )
         return best
 
@@ -590,6 +657,7 @@ class NpcTraffic:
         cx, cy, fx, fy = self._path_pose(car)
         car.fwd_x, car.fwd_y = fx, fy
         car.heading = math.degrees(math.atan2(-fx, fy))
+        car.yaw_rate = 0.0
         car.node.setPos(cx, cy, self._surface_z)
         car.node.setH(car.heading)
 
@@ -598,9 +666,14 @@ class NpcTraffic:
         if len(car.path) < 2:
             return
 
+        # Longer look-ahead at speed; stretch a bit more while turning hard.
+        turn_boost = 1.0 + min(0.45, abs(car.yaw_rate) / _MAX_STEER_RATE)
         look_ahead = max(
             _LOOK_AHEAD_MIN,
-            min(_LOOK_AHEAD_MAX, max(car.speed, 1.0) * _LOOK_AHEAD_TIME),
+            min(
+                _LOOK_AHEAD_MAX,
+                max(car.speed, 1.0) * _LOOK_AHEAD_TIME * turn_boost,
+            ),
         )
         look = self._sample_path_point(car, look_ahead)
         if look is None:
@@ -612,15 +685,27 @@ class NpcTraffic:
         dy = look.y - py
         ld2 = dx * dx + dy * dy
         if ld2 > 1e-8:
-            desired = math.degrees(math.atan2(-dx, dy))
+            chase = math.degrees(math.atan2(-dx, dy))
+            # Blend path tangent so segment hops don't yank the nose.
+            _px, _py, tfx, tfy = self._path_pose(car)
+            tangent = math.degrees(math.atan2(-tfx, tfy))
+            desired = _lerp_angle(chase, tangent, _PATH_TANGENT_BLEND)
             alpha = math.radians(_angle_delta(car.heading, desired))
+            # Cap alpha so a short look-ahead never commands a spin.
+            alpha = max(-math.radians(55.0), min(math.radians(55.0), alpha))
             curvature = 2.0 * math.sin(alpha) / math.sqrt(ld2)
         else:
             curvature = 0.0
 
-        yaw_rate = math.degrees(car.speed * curvature)
-        yaw_rate = max(-_MAX_STEER_RATE, min(_MAX_STEER_RATE, yaw_rate))
-        car.heading = (car.heading + yaw_rate * dt) % 360.0
+        target_yaw = math.degrees(car.speed * curvature)
+        target_yaw = max(-_MAX_STEER_RATE, min(_MAX_STEER_RATE, target_yaw))
+        # Slow cars need enough yaw authority to finish a corner without stalling.
+        if car.speed < 2.5 and abs(target_yaw) < 8.0 and abs(curvature) > 0.02:
+            target_yaw = math.copysign(max(abs(target_yaw), 18.0), target_yaw)
+
+        yaw_blend = 1.0 - math.exp(-_YAW_FILTER_HZ * dt)
+        car.yaw_rate += (target_yaw - car.yaw_rate) * yaw_blend
+        car.heading = (car.heading + car.yaw_rate * dt) % 360.0
 
         hx = -math.sin(math.radians(car.heading))
         hy = math.cos(math.radians(car.heading))
@@ -634,10 +719,14 @@ class NpcTraffic:
         ex = path_x - nx
         ey = path_y - ny
         err = math.hypot(ex, ey)
+        # Progressive lane rejoin: gentle when close, firmer when drifted.
+        if err > 0.06:
+            soft = 1.0 - math.exp(-2.4 * dt)
+            t = min(1.0, err / _LATERAL_REJOIN)
+            strength = _LATERAL_SOFT + (_LATERAL_PULL - _LATERAL_SOFT) * (t * t)
+            nx += ex * soft * strength
+            ny += ey * soft * strength
         if err > _LATERAL_REJOIN:
-            pull = (1.0 - math.exp(-3.0 * dt)) * _LATERAL_PULL
-            nx += ex * pull
-            ny += ey * pull
             self._project_progress(car, nx, ny)
         else:
             self._advance(car, travel)
@@ -651,6 +740,7 @@ class NpcTraffic:
             car.node.setPos(end.x, end.y, self._surface_z)
             car.speed = max(0.0, car.speed * 0.35)
             car.speed_cmd = car.speed
+            car.yaw_rate = 0.0
 
     def _advance(self, car: NpcCar, travel: float) -> None:
         remaining = travel
@@ -956,3 +1046,8 @@ def _heading_axis(heading_deg: float) -> str:
 
 def _angle_delta(from_deg: float, to_deg: float) -> float:
     return (to_deg - from_deg + 180.0) % 360.0 - 180.0
+
+
+def _lerp_angle(a_deg: float, b_deg: float, t: float) -> float:
+    """Interpolate shortest arc from ``a`` toward ``b`` by fraction ``t``."""
+    return (a_deg + _angle_delta(a_deg, b_deg) * t) % 360.0

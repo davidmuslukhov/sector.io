@@ -207,6 +207,49 @@ class MiniMap:
     def toggle_full(self) -> None:
         self.set_full(not self._full)
 
+    def mouse_window_uv(self) -> tuple[float, float] | None:
+        """Mouse position as window UVs (0–1, origin bottom-left), or None."""
+        if not self._visible or not self._base.mouseWatcherNode.hasMouse():
+            return None
+        win = self._base.win
+        pointer = win.getPointer(0)
+        w = max(1, win.getXSize())
+        h = max(1, win.getYSize())
+        u = pointer.getX() / w
+        # Win32 pointer Y is from the top; display-region V is from the bottom.
+        v = 1.0 - pointer.getY() / h
+        return u, v
+
+    def contains_mouse(self) -> bool:
+        """True when the cursor is inside the active minimap DisplayRegion."""
+        uv = self.mouse_window_uv()
+        if uv is None:
+            return False
+        u, v = uv
+        left, right, bottom, top = self._region
+        return left <= u <= right and bottom <= v <= top
+
+    def mouse_to_world_xy(self) -> tuple[float, float] | None:
+        """Map cursor → world XY in the minimap camera's parent space.
+
+        The minimap cam is top-down ortho (HPR 0, −90, 0), so film X/Y map
+        directly onto parent X/Y around the camera position.
+        """
+        uv = self.mouse_window_uv()
+        if uv is None:
+            return None
+        u, v = uv
+        left, right, bottom, top = self._region
+        if not (left <= u <= right and bottom <= v <= top):
+            return None
+        nx = (u - left) / max(1e-6, right - left) * 2.0 - 1.0
+        ny = (v - bottom) / max(1e-6, top - bottom) * 2.0 - 1.0
+        film = self._lens.getFilmSize()
+        half_w = film.getX() * 0.5
+        half_h = film.getY() * 0.5
+        cam = self._cam
+        return cam.getX() + nx * half_w, cam.getY() + ny * half_h
+
     def update(self, target: NodePath) -> None:
         """Center the ortho view on ``target`` (corner) or the city (full)."""
         if not self._visible:
@@ -215,7 +258,8 @@ class MiniMap:
             cx, cy = self._full_center
             self._cam.setPos(cx, cy, self._height)
         else:
-            self._cam.setPos(target.getX(), target.getY(), self._height)
+            pos = target.getPos(self._base.render)
+            self._cam.setPos(pos.x, pos.y, self._height)
 
         if self._pip.getParent() != target:
             self._pip.reparentTo(target)

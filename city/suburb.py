@@ -44,6 +44,7 @@ def build_spur_housing(
     west_extend: float,
     surface_z: float,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> NodePath:
     """Fill parcels along the spur grid: inside and outside the collectors."""
     root = parent.attachNewNode("spur-housing")
@@ -103,6 +104,7 @@ def build_spur_housing(
                         surface_z,
                         face_north=(y_sign < 0),  # face the arterial
                         colliders=colliders,
+                        loot_sites=loot_sites,
                     )
                     block.flattenStrong()
 
@@ -127,6 +129,7 @@ def build_spur_housing(
                     surface_z,
                     face_north=face_north,
                     colliders=colliders,
+                    loot_sites=loot_sites,
                 )
                 block.flattenStrong()
 
@@ -144,6 +147,7 @@ def _fill_parcel(
     *,
     face_north: bool,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     # Normalize so x0 < x1, y0 < y1.
     if x0 > x1:
@@ -171,6 +175,7 @@ def _fill_parcel(
             surface_z,
             face_north=face_north,
             colliders=colliders,
+            loot_sites=loot_sites,
         )
 
 
@@ -185,6 +190,7 @@ def _detached_house(
     *,
     face_north: bool,
     colliders: CollisionWorld | None = None,
+    loot_sites: list[tuple[float, float, float, float]] | None = None,
 ) -> None:
     lot_w = x1 - x0
     lot_d = y1 - y0
@@ -246,6 +252,8 @@ def _detached_house(
     body.setMaterial(facade, 1)
     if colliders is not None:
         colliders.add_box(hcx, hcy, house_w, house_d)
+    if loot_sites is not None:
+        loot_sites.append((hcx, hcy, house_w, house_d))
 
     # Simple gable roof slab + ridge.
     roof_h = 0.45
