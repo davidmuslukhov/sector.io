@@ -6,6 +6,7 @@ import math
 
 from panda3d.core import Material, NodePath
 
+from city.gun import make_pistol
 from city.mesh import box_instance, cylinder_instance
 
 # Walk / sprint limb swing (degrees) and cadence.
@@ -78,6 +79,15 @@ def make_player_pedestrian(parent: NodePath) -> NodePath:
         hand.setMaterial(skin, 1)
         joints[f"{side}_arm"] = joint
 
+    # Pistol on the right hand (hidden until Free Roam equip).
+    # Barrel is local +Y; P=-90 aligns it with the arm's -Z (toward the hand).
+    # Positive arm pitch then aims the muzzle forward (+Y on the ped).
+    pistol = make_pistol(joints["right_arm"])
+    pistol.setPos(0.02, 0.0, -0.42)
+    pistol.setH(0.0)
+    pistol.setP(-90.0)
+    pistol.setR(0.0)
+
     # Head
     head = cylinder_instance(root, 0.12, 0.22, segments=10)
     head.setPos(0.0, 0.0, 1.12)
@@ -105,6 +115,7 @@ def make_player_pedestrian(parent: NodePath) -> NodePath:
 
     root.setPythonTag("anim_joints", joints)
     root.setPythonTag("parachute", chute)
+    root.setPythonTag("pistol", pistol)
     root.setPythonTag("anim_phase", 0.0)
     root.setPythonTag("anim_base_z", 0.0)
     return root
@@ -121,6 +132,17 @@ def set_parachute_visible(root: NodePath, visible: bool) -> None:
         chute.hide()
 
 
+def set_pistol_visible(root: NodePath, visible: bool) -> None:
+    """Show or hide the Free Roam pistol on the right hand."""
+    pistol = root.getPythonTag("pistol")
+    if pistol is None or pistol.isEmpty():
+        return
+    if visible:
+        pistol.show()
+    else:
+        pistol.hide()
+
+
 def reset_player_anim(root: NodePath, *, surface_z: float | None = None) -> None:
     """Snap limbs back to a standing pose."""
     joints = root.getPythonTag("anim_joints")
@@ -132,10 +154,39 @@ def reset_player_anim(root: NodePath, *, surface_z: float | None = None) -> None
     if "torso" in joints:
         joints["torso"].setP(0.0)
     set_parachute_visible(root, False)
+    set_pistol_visible(root, False)
     root.setPythonTag("anim_phase", 0.0)
     if surface_z is not None:
         root.setPythonTag("anim_base_z", surface_z)
         root.setZ(surface_z)
+
+
+def _apply_punch_pose(
+    right_arm: NodePath,
+    left_arm: NodePath,
+    torso: NodePath | None,
+    *,
+    punch_t: float,
+    punch_duration: float,
+) -> None:
+    """Wind-up then jab the right arm; slight torso twist."""
+    if punch_duration <= 1e-6:
+        return
+    u = 1.0 - max(0.0, min(1.0, punch_t / punch_duration))
+    if u < 0.4:
+        blend = u / 0.4
+        right_arm.setP(-50.0 * blend)
+        right_arm.setR(28.0 * blend)
+        left_arm.setP(18.0 * blend)
+        if torso is not None:
+            torso.setP(-4.0 * blend)
+    else:
+        blend = min(1.0, (u - 0.4) / 0.3)
+        right_arm.setP(-50.0 + 155.0 * blend)
+        right_arm.setR(28.0 - 36.0 * blend)
+        left_arm.setP(18.0 - 8.0 * blend)
+        if torso is not None:
+            torso.setP(-4.0 + 10.0 * blend)
 
 
 def update_player_anim(
@@ -147,6 +198,9 @@ def update_player_anim(
     surface_z: float,
     airborne: bool = False,
     parachuting: bool = False,
+    armed: bool = False,
+    punch_t: float = 0.0,
+    punch_duration: float = 0.36,
 ) -> None:
     """Advance the walk / sprint / jump / parachute limb cycle."""
     joints = root.getPythonTag("anim_joints")
@@ -159,6 +213,7 @@ def update_player_anim(
     left_arm = joints["left_arm"]
     right_arm = joints["right_arm"]
     torso = joints.get("torso")
+    punching = punch_t > 0.0 and not armed and not parachuting
 
     if parachuting:
         set_parachute_visible(root, True)
@@ -180,16 +235,20 @@ def update_player_anim(
         left_leg.setP(-38.0)
         right_leg.setP(-22.0)
         left_arm.setP(48.0)
-        right_arm.setP(-42.0)
+        if armed:
+            # Positive pitch swings the limb forward (same as the walk cycle).
+            right_arm.setP(95.0)
+            right_arm.setR(-8.0)
+        else:
+            right_arm.setP(-42.0)
+            right_arm.setR(0.0)
         left_arm.setR(0.0)
-        right_arm.setR(0.0)
         if torso is not None:
             torso.setP(-10.0)
         root.setZ(surface_z)
     elif moving:
         set_parachute_visible(root, False)
         left_arm.setR(0.0)
-        right_arm.setR(0.0)
         cadence = 14.0 if sprinting else 9.5
         phase += dt * cadence * math.tau
         swing = _SPRINT_SWING if sprinting else _WALK_SWING
@@ -198,7 +257,12 @@ def update_player_anim(
         left_leg.setP(leg_p)
         right_leg.setP(-leg_p)
         left_arm.setP(arm_p)
-        right_arm.setP(-arm_p)
+        if armed:
+            right_arm.setP(95.0)
+            right_arm.setR(-8.0)
+        else:
+            right_arm.setP(-arm_p)
+            right_arm.setR(0.0)
         if torso is not None:
             lean = -6.0 if sprinting else -2.5
             torso.setP(lean + math.sin(phase * 2.0) * 1.5)
@@ -207,15 +271,29 @@ def update_player_anim(
     else:
         set_parachute_visible(root, False)
         left_arm.setR(0.0)
-        right_arm.setR(0.0)
         # Ease limbs toward rest; soft idle bob so the figure still feels alive.
         ease = min(1.0, dt * 10.0)
-        for joint in (left_leg, right_leg, left_arm, right_arm):
+        for joint in (left_leg, right_leg, left_arm):
             joint.setP(joint.getP() * (1.0 - ease))
+        if armed:
+            right_arm.setP(95.0)
+            right_arm.setR(-8.0)
+        else:
+            right_arm.setP(right_arm.getP() * (1.0 - ease))
+            right_arm.setR(0.0)
         if torso is not None:
             torso.setP(torso.getP() * (1.0 - ease))
         phase += dt * 2.4
         root.setZ(surface_z + math.sin(phase) * _IDLE_BOB)
+
+    if punching:
+        _apply_punch_pose(
+            right_arm,
+            left_arm,
+            torso,
+            punch_t=punch_t,
+            punch_duration=punch_duration,
+        )
 
     root.setPythonTag("anim_phase", phase)
     root.setPythonTag("anim_base_z", surface_z)

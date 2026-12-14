@@ -7,15 +7,16 @@ import random
 
 from panda3d.core import Material, NodePath, Point3, TextNode, Vec3
 
+from city.car import CAR_MESH_SCALE
 from city.mesh import box_instance, cylinder_instance
 
-_CURB_OFFSET = 2.2
+_CURB_OFFSET = 2.2 * CAR_MESH_SCALE
 _BOARD_SECONDS = 0.4
 _ALIGHT_SECONDS = 0.4
 _THANKS_SECONDS = 1.2
 
 # Rear-door hop target in taxi local space (+Y forward).
-_DOOR_LOCAL = Vec3(0.45, -0.22, 0.0)
+_DOOR_LOCAL = Vec3(0.45 * CAR_MESH_SCALE, -0.22 * CAR_MESH_SCALE, 0.0)
 
 _SHIRT_COLORS: tuple[tuple[float, float, float], ...] = (
     (0.85, 0.25, 0.22),
@@ -58,7 +59,7 @@ def make_passenger(
     pants: tuple[float, float, float],
     skin: tuple[float, float, float],
 ) -> NodePath:
-    """Low-poly pedestrian; feet sit on Z=0, local +Y faces forward."""
+    """Low-poly pedestrian; sized like the Free Roam player. Feet on Z=0."""
     root = parent.attachNewNode("passenger")
     shirt_m = _mat(shirt)
     pants_m = _mat(pants, ambient_scale=0.35, shininess=8.0)
@@ -66,41 +67,41 @@ def make_passenger(
     shoe_m = _mat((0.12, 0.1, 0.09), ambient_scale=0.5, shininess=6.0)
     hair_m = _mat((0.15, 0.1, 0.08), ambient_scale=0.4, shininess=8.0)
 
-    # Legs
-    for x in (-0.07, 0.07):
-        leg = box_instance(root, 0.1, 0.1, 0.34)
-        leg.setPos(x, 0.0, 0.17)
+    # Legs (player-matched proportions).
+    for x in (-0.09, 0.09):
+        leg = box_instance(root, 0.12, 0.14, 0.55)
+        leg.setPos(x, 0.0, 0.275)
         leg.setMaterial(pants_m, 1)
-        shoe = box_instance(root, 0.11, 0.16, 0.06)
-        shoe.setPos(x, 0.03, 0.03)
+        shoe = box_instance(root, 0.14, 0.22, 0.08)
+        shoe.setPos(x, 0.04, 0.04)
         shoe.setMaterial(shoe_m, 1)
 
     # Pelvis + torso
-    pelvis = box_instance(root, 0.28, 0.16, 0.14)
-    pelvis.setPos(0.0, 0.0, 0.41)
+    pelvis = box_instance(root, 0.32, 0.18, 0.16)
+    pelvis.setPos(0.0, 0.0, 0.48)
     pelvis.setMaterial(pants_m, 1)
 
-    torso = box_instance(root, 0.3, 0.18, 0.32)
-    torso.setPos(0.0, 0.0, 0.64)
+    torso = box_instance(root, 0.34, 0.2, 0.42)
+    torso.setPos(0.0, 0.0, 0.78)
     torso.setMaterial(shirt_m, 1)
 
     # Arms
-    for x, sx in ((-0.2, -1.0), (0.2, 1.0)):
-        arm = box_instance(root, 0.08, 0.08, 0.28)
-        arm.setPos(x, 0.0, 0.62)
+    for x in (-0.22, 0.22):
+        arm = box_instance(root, 0.1, 0.12, 0.4)
+        arm.setPos(x, 0.0, 0.72)
         arm.setMaterial(shirt_m, 1)
-        hand = box_instance(root, 0.07, 0.07, 0.08)
-        hand.setPos(x, 0.0, 0.44)
+        hand = box_instance(root, 0.09, 0.09, 0.09)
+        hand.setPos(x, 0.0, 0.48)
         hand.setMaterial(skin_m, 1)
 
     # Head
-    head = cylinder_instance(root, 0.11, 0.16, segments=12)
-    head.setPos(0.0, 0.0, 0.92)
+    head = cylinder_instance(root, 0.12, 0.22, segments=12)
+    head.setPos(0.0, 0.0, 1.12)
     head.setR(90.0)
     head.setMaterial(skin_m, 1)
 
-    hair = box_instance(root, 0.2, 0.18, 0.06)
-    hair.setPos(0.0, 0.0, 1.02)
+    hair = box_instance(root, 0.22, 0.22, 0.08)
+    hair.setPos(0.0, 0.0, 1.24)
     hair.setMaterial(hair_m, 1)
 
     return root

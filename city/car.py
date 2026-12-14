@@ -7,6 +7,10 @@ from panda3d.core import Material, NodePath, TransparencyAttrib
 from city.materials import car_material
 from city.mesh import box_instance, cylinder_instance
 
+# Sedans were authored ~half as tall as the Free Roam player (~1.29). Scale so
+# a standing ped reads as human-sized next to any car mesh.
+CAR_MESH_SCALE = 1.9
+
 
 def _mat(
     rgb: tuple[float, float, float],
@@ -162,6 +166,7 @@ def make_player_car(
             hub.setMaterial(rim, 1)
 
     # Slightly longer nose so it reads as a cab, not a van.
+    root.setScale(CAR_MESH_SCALE)
     return root
 
 
@@ -273,6 +278,7 @@ def make_npc_car(
     root.setPythonTag("taillight_material", taillight)
     root.setPythonTag("indicator_left_mat", indicator_l)
     root.setPythonTag("indicator_right_mat", indicator_r)
+    root.setScale(CAR_MESH_SCALE)
     return root
 
 
@@ -435,4 +441,5 @@ def make_police_cruiser(parent: NodePath) -> NodePath:
     root.setPythonTag("glow_blue_mat", glow_blue)
     root.setPythonTag("glow_red_node", red_glow)
     root.setPythonTag("glow_blue_node", blue_glow)
+    root.setScale(CAR_MESH_SCALE)
     return root

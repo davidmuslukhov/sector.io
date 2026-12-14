@@ -29,7 +29,7 @@ from city.airport import (
     plane_near,
     resolve_against_plane,
 )
-from city.car import make_player_car
+from city.car import CAR_MESH_SCALE, make_player_car
 from city.collision import CollisionWorld
 from city.downtown import build_downtown
 from city.enforcement import EnforcementManager, PlayerDriveState
@@ -52,6 +52,7 @@ from city.gps import (
     find_path_astar,
     make_graph_from_centers,
 )
+from city.gun import GunState
 from city.loot import LootManager
 from city.materials import building_material, highway_material, lawn_material, road_material
 from city.mesh import box_instance, ring_sector_instance
@@ -64,10 +65,12 @@ from city.parked_cars import (
     resolve_against_parked,
 )
 from city.passenger import PassengerActor
+from city.pedestrians import NpcPedestrians
 from city.player import (
     make_player_pedestrian,
     reset_player_anim,
     set_parachute_visible,
+    set_pistol_visible,
     update_player_anim,
 )
 from city.residential import build_townhouses
@@ -158,12 +161,14 @@ _CAR_ARROW_STEER_SCALE = 0.3
 _CAR_TURN_FULL_SPEED = 6.0
 _CAR_BOUNDS_PAD = 2.0
 # Circle proxy for the sedan (half-width ~0.3); slightly larger so bumps feel solid.
-_CAR_COLLIDE_RADIUS = 0.42
+_CAR_COLLIDE_RADIUS = 0.42 * CAR_MESH_SCALE
 # Sub-step moves so fast travel cannot tunnel through thin trunks.
-_CAR_COLLIDE_STEP = 0.35
+_CAR_COLLIDE_STEP = 0.35 * CAR_MESH_SCALE
 # Off asphalt (lawn / forest / pads): half of on-road top speed.
 _CAR_OFFROAD_SPEED_SCALE = 0.5
 _ON_ROAD_PAD = 0.22
+# Step-out distance from a driven curb car (passenger side).
+_CAR_EXIT_SIDE = 1.15 * CAR_MESH_SCALE
 
 # Free Roam on-foot feel.
 _WALK_SPEED = 5.2
@@ -173,6 +178,11 @@ _PED_COLLIDE_RADIUS = 0.22
 _PED_BOUNDS_PAD = 1.2
 _JUMP_SPEED = 7.2
 _JUMP_GRAVITY = 22.0
+# Unarmed RMB jab (seconds remaining counts down; hit lands mid-swing).
+_PUNCH_DURATION = 0.36
+_PUNCH_HIT_AT = 0.22
+_PUNCH_REACH = 0.95
+_PUNCH_HIT_RADIUS = 0.45
 
 # Free Roam airplane (arcade flight).
 _PLANE_MAX_SPEED = 48.0
@@ -201,7 +211,7 @@ _CHASE_PITCH_MIN = 6.0
 _CHASE_PITCH_MAX = 78.0
 _CHASE_DIST_MIN = 1.2
 _CHASE_DIST_MAX = 22.0
-_CHASE_CAR_DISTANCE = 3.4
+_CHASE_CAR_DISTANCE = 3.4 * CAR_MESH_SCALE
 _CHASE_CAR_PITCH = 24.0
 _CHASE_PED_DISTANCE = 2.8
 _CHASE_PED_PITCH = 28.0
@@ -271,6 +281,7 @@ class CityApp(ShowBase):
         self._ped_vz = 0.0
         self._ped_air_z = 0.0
         self._jump_latched = False
+        self._punch_t = 0.0
         self._plane: NodePath | None = None
         self._in_plane = False
         self._plane_alt = 0.0
@@ -313,11 +324,13 @@ class CityApp(ShowBase):
         self._spawn_player_pedestrian()
         self._setup_gps()
         self._spawn_npc_traffic()
+        self._spawn_pedestrians()
         self._spawn_enforcement()
         self._build_lighting()
         self._world.setScale(_WORLD_SCALE)
         # Precip lives under ``_world`` so streaks scale with the city.
         self._precip = PrecipitationFX(self._world)
+        self._gun = GunState(self._world, surface_z=self._road_surface_z)
         self._setup_camera()
         self._setup_minimap()
         self._setup_fps_counter()
@@ -508,6 +521,8 @@ class CityApp(ShowBase):
         self._car_speed = 0.0
         self._reset_plane_flight()
         set_parachute_visible(self._player_ped, False)
+        self._holster_gun()
+        self._gun.reset_session()
         self._cash = 0.0
         self._bonus_time = 0.0
         self._camera_shake = 0.0
@@ -570,6 +585,8 @@ class CityApp(ShowBase):
         self._parachuting = False
         self._car_speed = 0.0
         self._reset_plane_flight()
+        self._holster_gun()
+        self._gun.reset_session()
         set_parachute_visible(self._player_ped, False)
         self._respawn_plane_at_airport()
         self._clear_freeroam_route()
@@ -1170,6 +1187,18 @@ class CityApp(ShowBase):
         )
         self._prompt_hud_text = ""
         self._prompt_hud.hide()
+        # Screen-center crosshair while the Free Roam pistol is drawn.
+        self._crosshair = OnscreenText(
+            text="+",
+            parent=self.aspect2d,
+            pos=(0.0, -0.02),
+            scale=0.07,
+            fg=(0.95, 0.95, 0.92, 0.9),
+            shadow=(0.0, 0.0, 0.0, 0.55),
+            align=TextNode.ACenter,
+            mayChange=False,
+        )
+        self._crosshair.hide()
         self._receipt_root = None
 
     def _pick_far_node(
@@ -1503,6 +1532,7 @@ class CityApp(ShowBase):
             surface_z=self._road_surface_z,
             traffic_lights=self._traffic_light_system,
             arterial_index=_ARTERIAL_INDEX,
+            colliders=self._colliders,
         )
         if not self.taskMgr.hasTaskNamed("npc-traffic"):
             self.taskMgr.add(self._npc_traffic_task, "npc-traffic")
@@ -1564,6 +1594,24 @@ class CityApp(ShowBase):
         )
         return task.cont
 
+    def _spawn_pedestrians(self) -> None:
+        """Populate sidewalks with strolling NPC pedestrians."""
+        self._npc_pedestrians = NpcPedestrians(
+            self._world,
+            self._gps_graph,
+            count=28,
+            surface_z=self._road_surface_z,
+        )
+        if not self.taskMgr.hasTaskNamed("npc-pedestrians"):
+            self.taskMgr.add(self._npc_pedestrians_task, "npc-pedestrians")
+
+    def _npc_pedestrians_task(self, task):
+        if not (self._playing or self._map_mode):
+            return task.cont
+        dt = min(self.clock.getDt(), 0.05)
+        self._npc_pedestrians.update(dt)
+        return task.cont
+
     def _spawn_enforcement(self) -> None:
         """Speed-trap / traffic-enforcement cruisers on the road graph."""
         self._enforcement = EnforcementManager(
@@ -1572,6 +1620,7 @@ class CityApp(ShowBase):
             surface_z=self._road_surface_z,
             traffic_lights=self._traffic_light_system,
             arterial_index=_ARTERIAL_INDEX,
+            colliders=self._colliders,
         )
 
     def _is_on_arterial(self, x: float, y: float) -> bool:
@@ -1811,6 +1860,9 @@ class CityApp(ShowBase):
         if self._free_roam:
             self.accept("e", self._on_interact)
             self.accept("E", self._on_interact)
+            self.accept("q", self._toggle_gun)
+            self.accept("Q", self._toggle_gun)
+            self.accept("mouse3", self._on_rmb)
             self.accept("backspace", self._exit_free_roam)
         else:
             self.accept("r", self._roll_new_fare)
@@ -1835,6 +1887,9 @@ class CityApp(ShowBase):
         self.ignore("R")
         self.ignore("e")
         self.ignore("E")
+        self.ignore("q")
+        self.ignore("Q")
+        self.ignore("mouse3")
         self.ignore("backspace")
         self.ignore("m")
         self.ignore("M")
@@ -1895,7 +1950,85 @@ class CityApp(ShowBase):
         self._set_prompt_hud_text(f"+${payout:.0f}")
         self._enforcement_flash_timer = 1.2
 
+    def _holster_gun(self) -> None:
+        """Force-unequip the Free Roam pistol (vehicle enter / session end)."""
+        if hasattr(self, "_gun"):
+            self._gun.equipped = False
+        if hasattr(self, "_player_ped"):
+            set_pistol_visible(self._player_ped, False)
+        self._update_crosshair()
+
+    def _toggle_gun(self) -> None:
+        """Q: equip / unequip pistol while Free Roam on foot."""
+        if not (self._playing and self._free_roam):
+            return
+        if self._in_vehicle or self._parachuting:
+            return
+        self._gun.equipped = not self._gun.equipped
+        if self._gun.equipped:
+            self._punch_t = 0.0
+        set_pistol_visible(self._player_ped, self._gun.equipped)
+        self._update_crosshair()
+        self._update_prompt_hud()
+
+    def _update_crosshair(self) -> None:
+        """Show a center reticle only while the pistol is equipped on foot."""
+        if not hasattr(self, "_crosshair"):
+            return
+        show = (
+            self._playing
+            and self._free_roam
+            and not self._in_vehicle
+            and not self._parachuting
+            and getattr(self, "_gun", None) is not None
+            and self._gun.equipped
+        )
+        if show:
+            self._crosshair.show()
+        else:
+            self._crosshair.hide()
+
+    def _on_rmb(self) -> None:
+        """RMB: fire when armed, otherwise throw a punch (on foot only)."""
+        if not (self._playing and self._free_roam):
+            return
+        if self._in_vehicle or self._parachuting:
+            return
+        if self._gun.equipped:
+            ped = self._player_ped
+            if self._gun.try_fire(ped.getX(), ped.getY(), ped.getH()):
+                self._camera_shake = max(self._camera_shake, 0.18)
+                self._update_prompt_hud()
+            return
+        self._try_punch()
+
+    def _try_punch(self) -> None:
+        """Start an unarmed jab if one is not already playing."""
+        if self._punch_t > 0.0 or self._gun.equipped:
+            return
+        self._punch_t = _PUNCH_DURATION
+
+    def _apply_punch_hit(self) -> None:
+        """Melee check in front of the player; knocks pedestrians down."""
+        if not hasattr(self, "_npc_pedestrians"):
+            return
+        ped = self._player_ped
+        heading = math.radians(ped.getH())
+        fx = -math.sin(heading)
+        fy = math.cos(heading)
+        hx = ped.getX() + fx * _PUNCH_REACH
+        hy = ped.getY() + fy * _PUNCH_REACH
+        shake = self._npc_pedestrians.hit_by_melee(
+            hx,
+            hy,
+            _PUNCH_HIT_RADIUS,
+            heading_deg=ped.getH(),
+        )
+        if shake > 0.0:
+            self._camera_shake = max(self._camera_shake, shake)
+
     def _enter_vehicle(self, car: ParkedCar) -> None:
+        self._holster_gun()
         self._driven_parked = car
         self._in_vehicle = True
         self._in_plane = False
@@ -1909,6 +2042,7 @@ class CityApp(ShowBase):
     def _enter_plane(self) -> None:
         if self._plane is None:
             return
+        self._holster_gun()
         self._in_vehicle = True
         self._in_plane = True
         self._driven_parked = None
@@ -1934,8 +2068,8 @@ class CityApp(ShowBase):
         heading = math.radians(car.node.getH())
         # Step out to the passenger side (+local X).
         side = 1.0
-        ox = math.cos(heading) * side * 1.15
-        oy = math.sin(heading) * side * 1.15
+        ox = math.cos(heading) * side * _CAR_EXIT_SIDE
+        oy = math.sin(heading) * side * _CAR_EXIT_SIDE
         px = car.node.getX() + ox
         py = car.node.getY() + oy
         px, py, _ = self._colliders.resolve_circle(px, py, _PED_COLLIDE_RADIUS)
@@ -1998,6 +2132,7 @@ class CityApp(ShowBase):
         plane = self._plane
         if plane is None:
             return
+        self._holster_gun()
         px = plane.getX()
         py = plane.getY()
         pz = max(plane.getZ(), self._road_surface_z + 1.0)
@@ -2039,6 +2174,7 @@ class CityApp(ShowBase):
         self._ped_vz = 0.0
         self._ped_air_z = 0.0
         self._jump_latched = False
+        self._punch_t = 0.0
 
     def _reset_plane_flight(self) -> None:
         self._plane_alt = 0.0
@@ -2084,7 +2220,15 @@ class CityApp(ShowBase):
         if self._loot.nearest_active(px, py) is not None:
             self._set_prompt_hud_text("E  Loot Building")
             return
-        self._set_prompt_hud_text("")
+        if self._gun.equipped:
+            if self._gun.reloading:
+                self._set_prompt_hud_text("Reloading… · Q Holster")
+            else:
+                self._set_prompt_hud_text(
+                    f"RMB Fire · Q Holster · {self._gun.ammo}/{self._gun.mag_size}"
+                )
+            return
+        self._set_prompt_hud_text("Q Equip · RMB Punch")
 
     def _highway_centerline_dist(self, x: float, y: float) -> float:
         """Distance to the rounded-rect highway centerline."""
@@ -2188,6 +2332,12 @@ class CityApp(ShowBase):
             self._vehicle_tick(dt)
 
         if self._free_roam:
+            if hasattr(self, "_gun"):
+                shake = self._gun.update(dt, getattr(self, "_npc_pedestrians", None))
+                if shake > 0.0:
+                    self._camera_shake = max(self._camera_shake, shake)
+                if self._camera_shake > 0.0:
+                    self._camera_shake = max(0.0, self._camera_shake - dt)
             self._loot.update(dt)
             self._update_freeroam_route(dt)
             if self._enforcement_flash_timer > 0.0:
@@ -2309,6 +2459,12 @@ class CityApp(ShowBase):
             steer += 1.0
         if self._keys["d"]:
             steer -= 1.0
+        # Arrows: same gentle fraction as taxi lane adjustments.
+        if self._keys["arrow_left"]:
+            steer += _CAR_ARROW_STEER_SCALE
+        if self._keys["arrow_right"]:
+            steer -= _CAR_ARROW_STEER_SCALE
+        steer = max(-1.0, min(1.0, steer))
         if steer != 0.0:
             ped.setH(ped.getH() + steer * _WALK_TURN_RATE * dt)
 
@@ -2365,10 +2521,18 @@ class CityApp(ShowBase):
             )
             nx, ny = self._npc_traffic.soft_push_player(x, y, _PED_COLLIDE_RADIUS)
             x, y = nx, ny
+            nx, ny = self._npc_pedestrians.soft_push_player(x, y, _PED_COLLIDE_RADIUS)
+            x, y = nx, ny
             x = max(x_lo, min(x_hi, x))
             y = max(y_lo, min(y_hi, y))
             ped.setX(x)
             ped.setY(y)
+
+        if self._punch_t > 0.0:
+            prev = self._punch_t
+            self._punch_t = max(0.0, self._punch_t - dt)
+            if prev > _PUNCH_HIT_AT >= self._punch_t:
+                self._apply_punch_hit()
 
         update_player_anim(
             ped,
@@ -2377,6 +2541,9 @@ class CityApp(ShowBase):
             sprinting=sprinting,
             airborne=not grounded,
             surface_z=self._road_surface_z + self._ped_air_z,
+            armed=self._gun.equipped,
+            punch_t=self._punch_t,
+            punch_duration=_PUNCH_DURATION,
         )
 
     def _vehicle_tick(self, dt: float) -> None:
@@ -2490,6 +2657,16 @@ class CityApp(ShowBase):
             self._car_speed *= 0.35
         self._last_hit_solid = hit_solid
         vehicle.setPos(x, y, self._road_surface_z)
+        # Pedestrians don't block the car — they get knocked down instead.
+        shake = self._npc_pedestrians.hit_by_vehicle(
+            x,
+            y,
+            radius,
+            speed=self._car_speed,
+            heading_deg=vehicle.getH(),
+        )
+        if shake > 0.0:
+            self._camera_shake = max(self._camera_shake, shake)
         if self._driven_parked is not None:
             self._driven_parked.sync_from_node()
 
@@ -2653,6 +2830,16 @@ class CityApp(ShowBase):
         x = max(x_lo, min(x_hi, x))
         y = max(y_lo, min(y_hi, y))
         plane.setPos(x, y, self._road_surface_z + self._plane_alt)
+        if not airborne:
+            shake = self._npc_pedestrians.hit_by_vehicle(
+                x,
+                y,
+                _PLANE_COLLIDE_RADIUS,
+                speed=self._car_speed,
+                heading_deg=plane.getH(),
+            )
+            if shake > 0.0:
+                self._camera_shake = max(self._camera_shake, shake)
         plane.setP(self._plane_pitch)
         # Mild bank from yaw input while airborne.
         bank = 0.0

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from panda3d.core import NodePath
 
-from city.car import make_npc_car
+from city.car import CAR_MESH_SCALE, make_npc_car
 from city.collision import CollisionWorld
 
 _COLOURS: tuple[tuple[float, float, float], ...] = (
@@ -24,11 +24,12 @@ _COLOURS: tuple[tuple[float, float, float], ...] = (
     (0.45, 0.45, 0.42),
 )
 
-# NPC sedan footprint (local X width × local Y length).
-_CAR_WIDTH = 0.56
-_CAR_LENGTH = 1.2
-_CORNER_CLEAR = 2.8
-_MIN_SPACING = 9.0
+# NPC sedan footprint (local X width × local Y length), after CAR_MESH_SCALE.
+_CAR_WIDTH = 0.56 * CAR_MESH_SCALE
+_CAR_LENGTH = 1.2 * CAR_MESH_SCALE
+_CORNER_CLEAR = 2.8 * CAR_MESH_SCALE
+_MIN_SPACING = 9.0 * CAR_MESH_SCALE
+_ENTER_REACH = 2.8 * CAR_MESH_SCALE
 
 
 @dataclass
@@ -104,7 +105,7 @@ def nearest_parked_car(
     x: float,
     y: float,
     *,
-    reach: float = 2.8,
+    reach: float = _ENTER_REACH,
 ) -> ParkedCar | None:
     best: ParkedCar | None = None
     best_d = reach

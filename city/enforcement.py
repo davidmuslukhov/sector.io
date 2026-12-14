@@ -14,7 +14,8 @@ from panda3d.core import (
     Vec3,
 )
 
-from city.car import make_police_cruiser
+from city.car import CAR_MESH_SCALE, make_police_cruiser
+from city.collision import CollisionWorld
 from city.gps import RoadGraph, find_path_astar
 from city.mesh import ring_sector_instance
 from city.npc_traffic import _fillet_path, _offset_polyline
@@ -31,7 +32,8 @@ _PATROL_SPEED = 11.0
 _PURSUIT_SPEED = 31.0
 _MIN_SPAWN_DIST = 90.0
 _DESPAWN_DIST = 320.0
-_LANE_OFFSET = 0.38
+_LANE_OFFSET = 0.28
+_NPC_COLLIDE_RADIUS = 0.42 * CAR_MESH_SCALE
 _MIN_GOAL_DIST = 50.0
 _REPLANS_PER_FRAME = 2
 _PURSUIT_REPLAN_INTERVAL = 0.85
@@ -56,19 +58,20 @@ _SPEED_FILTER_HZ = 2.8
 _YAW_FILTER_HZ = 7.0
 _MAX_STEER_RATE = 110.0
 _LOOK_AHEAD_TIME = 0.65
-_LOOK_AHEAD_MIN = 4.0
-_LOOK_AHEAD_MAX = 14.0
-_CORNER_LOOK = 18.0
-_CORNER_SPEED_MIN = 4.5
+_LOOK_AHEAD_MIN = 3.2
+_LOOK_AHEAD_MAX = 9.5
+_CORNER_LOOK = 16.0
+_CORNER_SPEED_MIN = 4.0
 _PURSUIT_CORNER_FLOOR = 9.0  # don't crawl while chasing
 _CORNER_DOT_FULL = 0.985
 _CORNER_DOT_SHARP = 0.12
-_FILLET_RADIUS = 5.2
-_FILLET_SAMPLES = 10
+# Match NPC traffic: tight junction arcs avoid corner buildings.
+_FILLET_RADIUS = 1.55
+_FILLET_SAMPLES = 8
 _LATERAL_REJOIN = 1.6
 _LATERAL_PULL = 0.26
 _LATERAL_SOFT = 0.11
-_PATH_TANGENT_BLEND = 0.36
+_PATH_TANGENT_BLEND = 0.40
 
 _STATE_PATROL = "PATROL"
 _STATE_PURSUIT = "PURSUIT"
@@ -240,10 +243,12 @@ class EnforcementManager:
         traffic_lights: TrafficLightSystem | None = None,
         arterial_index: int = 7,
         seed: int = 41,
+        colliders: CollisionWorld | None = None,
     ) -> None:
         self._graph = graph
         self._surface_z = surface_z
         self._lights = traffic_lights
+        self._colliders = colliders
         self._arterial_index = arterial_index
         self._rng = random.Random(seed)
         self._root = parent.attachNewNode("enforcement")
@@ -994,13 +999,14 @@ class EnforcementManager:
         if len(cruiser.path) < 2:
             return
 
-        turn_boost = 1.0 + min(0.4, abs(cruiser.yaw_rate) / _MAX_STEER_RATE)
+        turn_cut = max(0.55, 1.0 - min(0.5, abs(cruiser.yaw_rate) / _MAX_STEER_RATE))
         look_ahead = max(
-            _LOOK_AHEAD_MIN,
+            _LOOK_AHEAD_MIN * 0.75,
             min(
                 _LOOK_AHEAD_MAX,
-                max(cruiser.speed, 1.0) * _LOOK_AHEAD_TIME * turn_boost,
-            ),
+                max(cruiser.speed, 1.0) * _LOOK_AHEAD_TIME,
+            )
+            * turn_cut,
         )
         look = self._sample_path_point(cruiser, look_ahead)
         if look is None:
@@ -1049,7 +1055,22 @@ class EnforcementManager:
             strength = _LATERAL_SOFT + (_LATERAL_PULL - _LATERAL_SOFT) * (t * t)
             nx += ex * soft * strength
             ny += ey * soft * strength
-        if err > _LATERAL_REJOIN:
+
+        if self._colliders is not None:
+            nx, ny, hit_solid = self._colliders.resolve_circle(
+                nx, ny, _NPC_COLLIDE_RADIUS
+            )
+            if hit_solid:
+                cruiser.speed = min(
+                    cruiser.speed, max(_CORNER_SPEED_MIN, cruiser.speed * 0.82)
+                )
+                cruiser.speed_cmd = min(cruiser.speed_cmd, cruiser.speed)
+                self._project_progress(cruiser, nx, ny)
+            elif err > _LATERAL_REJOIN:
+                self._project_progress(cruiser, nx, ny)
+            else:
+                self._advance_path(cruiser, travel)
+        elif err > _LATERAL_REJOIN:
             self._project_progress(cruiser, nx, ny)
         else:
             self._advance_path(cruiser, travel)

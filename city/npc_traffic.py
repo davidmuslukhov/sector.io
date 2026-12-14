@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 
 from panda3d.core import Material, NodePath, Vec3
 
-from city.car import make_npc_car, npc_headlight_material
+from city.car import CAR_MESH_SCALE, make_npc_car, npc_headlight_material
+from city.collision import CollisionWorld
 from city.gps import RoadGraph, find_path_astar
 from city.traffic_lights import TrafficLightSystem
 
@@ -27,9 +28,12 @@ _NPC_COLOURS: tuple[tuple[float, float, float], ...] = (
 
 _MIN_GOAL_DIST = 55.0
 _REPLANS_PER_FRAME = 5
-_LANE_OFFSET = 0.38
+# Stay near centerline: large lane offsets + wide fillets rake corner buildings
+# once sedans are ~human-scaled (see CAR_MESH_SCALE).
+_LANE_OFFSET = 0.28
 # Right-hand traffic: offset to the right of travel (left-of-travel basis → negative).
 _DRIVE_LANE = -_LANE_OFFSET
+_NPC_COLLIDE_RADIUS = 0.42 * CAR_MESH_SCALE
 
 # Drive feel — accel / cornering / look-ahead.
 _ACCEL = 6.0
@@ -40,18 +44,20 @@ _SPEED_FILTER_HZ = 2.2
 _YAW_FILTER_HZ = 6.0  # softens chase-point heading hops
 _MAX_STEER_RATE = 95.0  # deg/s
 _LOOK_AHEAD_TIME = 0.72
-_LOOK_AHEAD_MIN = 4.5
-_LOOK_AHEAD_MAX = 12.0
-_CORNER_LOOK = 16.0
-_CORNER_SPEED_MIN = 3.8
+_LOOK_AHEAD_MIN = 3.2
+_LOOK_AHEAD_MAX = 9.0
+_CORNER_LOOK = 14.0
+_CORNER_SPEED_MIN = 3.4
 _CORNER_DOT_FULL = 0.985
 _CORNER_DOT_SHARP = 0.12
-_FILLET_RADIUS = 5.2
-_FILLET_SAMPLES = 10
+# Tight junction arcs stay in the intersection box; wide fillets (~5m) pass
+# through downtown podiums on right turns.
+_FILLET_RADIUS = 1.55
+_FILLET_SAMPLES = 8
 _LATERAL_REJOIN = 1.6
 _LATERAL_PULL = 0.25  # soft path rejoin (avoid sliding onto rails)
 _LATERAL_SOFT = 0.10  # continuous mild correction while on path
-_PATH_TANGENT_BLEND = 0.38  # mix path tangent into pursuit heading
+_PATH_TANGENT_BLEND = 0.42  # mix path tangent into pursuit heading
 
 # Car-following (time headway + closing penalty).
 _FOLLOW_MIN_GAP = 2.0
@@ -118,10 +124,12 @@ class NpcTraffic:
         seed: int = 7,
         traffic_lights: TrafficLightSystem | None = None,
         arterial_index: int = 7,
+        colliders: CollisionWorld | None = None,
     ) -> None:
         self._graph = graph
         self._surface_z = surface_z
         self._lights = traffic_lights
+        self._colliders = colliders
         self._arterial_index = arterial_index
         self._rng = random.Random(seed)
         self._root = parent.attachNewNode("npc-traffic")
@@ -666,14 +674,15 @@ class NpcTraffic:
         if len(car.path) < 2:
             return
 
-        # Longer look-ahead at speed; stretch a bit more while turning hard.
-        turn_boost = 1.0 + min(0.45, abs(car.yaw_rate) / _MAX_STEER_RATE)
+        # Shorter look-ahead in bends so pursuit doesn't chord-cut into buildings.
+        turn_cut = max(0.55, 1.0 - min(0.5, abs(car.yaw_rate) / _MAX_STEER_RATE))
         look_ahead = max(
-            _LOOK_AHEAD_MIN,
+            _LOOK_AHEAD_MIN * 0.75,
             min(
                 _LOOK_AHEAD_MAX,
-                max(car.speed, 1.0) * _LOOK_AHEAD_TIME * turn_boost,
-            ),
+                max(car.speed, 1.0) * _LOOK_AHEAD_TIME,
+            )
+            * turn_cut,
         )
         look = self._sample_path_point(car, look_ahead)
         if look is None:
@@ -726,7 +735,24 @@ class NpcTraffic:
             strength = _LATERAL_SOFT + (_LATERAL_PULL - _LATERAL_SOFT) * (t * t)
             nx += ex * soft * strength
             ny += ey * soft * strength
-        if err > _LATERAL_REJOIN:
+
+        # Keep bodies out of static scenery (path is nominal; pursuit can drift).
+        hit_solid = False
+        if self._colliders is not None:
+            nx, ny, hit_solid = self._colliders.resolve_circle(
+                nx, ny, _NPC_COLLIDE_RADIUS
+            )
+            if hit_solid:
+                car.speed = min(
+                    car.speed, max(_CORNER_SPEED_MIN, car.speed * 0.82)
+                )
+                car.speed_cmd = min(car.speed_cmd, car.speed)
+                self._project_progress(car, nx, ny)
+            elif err > _LATERAL_REJOIN:
+                self._project_progress(car, nx, ny)
+            else:
+                self._advance(car, travel)
+        elif err > _LATERAL_REJOIN:
             self._project_progress(car, nx, ny)
         else:
             self._advance(car, travel)
