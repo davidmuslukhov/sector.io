@@ -250,13 +250,13 @@ def _detached_house(
     body = box_instance(parent, house_w, house_d, body_h, bottom=False)
     body.setPos(hcx, hcy, surface_z + body_h * 0.5)
     body.setMaterial(facade, 1)
+    # Simple gable roof slab + ridge.
+    roof_h = 0.45
     if colliders is not None:
-        colliders.add_box(hcx, hcy, house_w, house_d)
+        colliders.add_box(hcx, hcy, house_w, house_d, top=body_h + roof_h)
     if loot_sites is not None:
         loot_sites.append((hcx, hcy, house_w, house_d))
 
-    # Simple gable roof slab + ridge.
-    roof_h = 0.45
     roof_slab = box_instance(
         parent, house_w + 0.35, house_d + 0.35, roof_h, bottom=False
     )
@@ -312,7 +312,7 @@ def _detached_house(
     garage.setPos(gx, gy, surface_z + garage_h * 0.5)
     garage.setMaterial(garage_mat, 1)
     if colliders is not None:
-        colliders.add_box(gx, gy, garage_w, garage_d)
+        colliders.add_box(gx, gy, garage_w, garage_d, top=garage_h + 0.25)
     g_roof = box_instance(parent, garage_w + 0.2, garage_d + 0.2, 0.3, bottom=False)
     g_roof.setPos(gx, gy, surface_z + garage_h + 0.1)
     g_roof.setMaterial(roof, 1)

@@ -167,7 +167,7 @@ def _build_terminal(
     body.setPos(x, y, surface_z + 1.6)
     body.setMaterial(terminal_material(), 1)
     if colliders is not None:
-        colliders.add_box(world_x + x, world_y + y, 14.0, 5.5)
+        colliders.add_box(world_x + x, world_y + y, 14.0, 5.5, top=3.52)
 
     glass = box_instance(parent, 12.5, 0.25, 2.0)
     glass.setPos(x, y - 2.85, surface_z + 1.5)
@@ -191,7 +191,7 @@ def _build_hangar(
     hall.setPos(x, y, surface_z + 1.8)
     hall.setMaterial(concrete_material(), 1)
     if colliders is not None:
-        colliders.add_box(world_x + x, world_y + y, 10.0, 8.0)
+        colliders.add_box(world_x + x, world_y + y, 10.0, 8.0, top=3.6)
 
     door = box_instance(parent, 7.5, 0.2, 2.8)
     door.setPos(x, y + 4.05, surface_z + 1.4)
@@ -211,7 +211,7 @@ def _build_control_tower(
     shaft.setPos(x, y, surface_z + 3.0)
     shaft.setMaterial(concrete_material(), 1)
     if colliders is not None:
-        colliders.add_box(world_x + x, world_y + y, 3.4, 3.4)
+        colliders.add_box(world_x + x, world_y + y, 3.4, 3.4, top=7.62)
 
     cab = box_instance(parent, 3.4, 3.4, 1.4)
     cab.setPos(x, y, surface_z + 6.7)

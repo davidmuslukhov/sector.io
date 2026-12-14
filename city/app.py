@@ -2384,7 +2384,7 @@ class CityApp(ShowBase):
         return task.cont
 
     def _parachute_tick(self, dt: float) -> None:
-        """Steer a deployed chute with WASD until touchdown."""
+        """Steer a deployed chute with WASD until touchdown (ground or roof)."""
         ped = self._player_ped
         steer = 0.0
         if self._keys["a"]:
@@ -2409,7 +2409,10 @@ class CityApp(ShowBase):
         x_hi = _BOUNDS_EAST - _PED_BOUNDS_PAD
         y_lo = _BOUNDS_SOUTH + _PED_BOUNDS_PAD
         y_hi = _BOUNDS_NORTH - _PED_BOUNDS_PAD
-        x, y, _ = self._colliders.resolve_circle(x, y, _PED_COLLIDE_RADIUS)
+        # Clear roofs at/below current altitude so the glide can settle on them.
+        x, y, _ = self._colliders.resolve_circle(
+            x, y, _PED_COLLIDE_RADIUS, clear_above=self._ped_air_z
+        )
         x, y, _ = resolve_against_parked(
             x, y, _PED_COLLIDE_RADIUS, self._parked_car_list
         )
@@ -2419,22 +2422,23 @@ class CityApp(ShowBase):
         ped.setX(x)
         ped.setY(y)
 
-        # Steady descent with a little flare when holding S near the ground.
+        support = self._colliders.roof_at(x, y)
+        # Steady descent with a little flare when holding S near the surface.
         descent = _PARA_DESCENT
-        if self._keys["s"] and self._ped_air_z < 6.0:
+        if self._keys["s"] and self._ped_air_z - support < 6.0:
             descent *= 0.55
         elif self._keys["w"]:
             descent *= 1.08
-        self._ped_air_z = max(0.0, self._ped_air_z - descent * dt)
+        self._ped_air_z = max(support, self._ped_air_z - descent * dt)
         z = self._road_surface_z + self._ped_air_z
-        if self._ped_air_z <= 0.05:
+        if self._ped_air_z <= support + 0.05:
             self._parachuting = False
-            self._ped_air_z = 0.0
+            self._ped_air_z = support
             self._ped_vz = 0.0
             self._jump_latched = bool(self._keys.get("space"))
             set_parachute_visible(ped, False)
-            reset_player_anim(ped, surface_z=self._road_surface_z)
-            ped.setPos(x, y, self._road_surface_z)
+            reset_player_anim(ped, surface_z=z)
+            ped.setPos(x, y, z)
             self._reset_chase_camera(on_foot=True)
             self._enforcement_flash_timer = 0.8
             self._update_prompt_hud()
@@ -2474,11 +2478,14 @@ class CityApp(ShowBase):
         if self._keys["s"]:
             move -= 1.0
 
-        grounded = self._ped_air_z <= 1e-4 and self._ped_vz <= 0.0
+        support = self._colliders.roof_at(ped.getX(), ped.getY())
+        grounded = self._ped_air_z <= support + 1e-4 and self._ped_vz <= 0.0
+        if grounded:
+            self._ped_air_z = support
         want_jump = bool(self._keys.get("space"))
         if grounded and want_jump and not self._jump_latched:
             self._ped_vz = _JUMP_SPEED
-            self._ped_air_z = max(self._ped_air_z, 1e-3)
+            self._ped_air_z = max(self._ped_air_z, support + 1e-3)
             self._jump_latched = True
             grounded = False
         if not want_jump:
@@ -2487,8 +2494,9 @@ class CityApp(ShowBase):
         if not grounded:
             self._ped_vz -= _JUMP_GRAVITY * dt
             self._ped_air_z += self._ped_vz * dt
-            if self._ped_air_z <= 0.0:
-                self._ped_air_z = 0.0
+            support = self._colliders.roof_at(ped.getX(), ped.getY())
+            if self._ped_air_z <= support and self._ped_vz <= 0.0:
+                self._ped_air_z = support
                 self._ped_vz = 0.0
                 grounded = True
 
@@ -2508,7 +2516,9 @@ class CityApp(ShowBase):
             x_hi = _BOUNDS_EAST - _PED_BOUNDS_PAD
             y_lo = _BOUNDS_SOUTH + _PED_BOUNDS_PAD
             y_hi = _BOUNDS_NORTH - _PED_BOUNDS_PAD
-            x, y, _ = self._colliders.resolve_circle(x, y, _PED_COLLIDE_RADIUS)
+            x, y, _ = self._colliders.resolve_circle(
+                x, y, _PED_COLLIDE_RADIUS, clear_above=self._ped_air_z
+            )
             x, y, _ = resolve_against_parked(
                 x, y, _PED_COLLIDE_RADIUS, self._parked_car_list
             )
@@ -2527,6 +2537,11 @@ class CityApp(ShowBase):
             y = max(y_lo, min(y_hi, y))
             ped.setX(x)
             ped.setY(y)
+            # Stepped off a roof ledge → start falling next frame.
+            support = self._colliders.roof_at(x, y)
+            if grounded and self._ped_air_z > support + 1e-4:
+                grounded = False
+                self._ped_vz = min(self._ped_vz, 0.0)
 
         if self._punch_t > 0.0:
             prev = self._punch_t

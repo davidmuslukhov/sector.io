@@ -198,7 +198,8 @@ def _build_quad(
         tier.setPos(cx, cy, z0 + h * 0.5)
         tier.setMaterial(concrete if i < 2 else terminal_material(), 1)
     if colliders is not None:
-        colliders.add_box(cx, cy, 4.5, 4.5)
+        # Low fountain tiers — walkable top of the upper basin.
+        colliders.add_box(cx, cy, 4.5, 4.5, top=1.55)
     spout = box_instance(parent, 0.35, 0.35, 2.4, bottom=False)
     spout.setPos(cx, cy, surface_z + 2.4)
     spout.setMaterial(trim, 1)
@@ -244,9 +245,13 @@ def _academic_hall(
     # Local +Y faces the loop centre.
     heading = angle + math.pi * 0.5
     hall.setH(math.degrees(heading))
+    # Cap sits just above the body; dome extras are ornaments, not the deck.
+    roof_top = 0.55 + height + 0.7
     if colliders is not None:
         # Podium footprint (slightly larger than the hall body).
-        colliders.add_oriented_box(x, y, length + 1.6, depth + 1.2, heading)
+        colliders.add_oriented_box(
+            x, y, length + 1.6, depth + 1.2, heading, top=roof_top
+        )
 
     # Raised terrace / podium clear of the road by placement math.
     podium = box_instance(hall, length + 1.6, depth + 1.2, 0.55, bottom=False)
@@ -329,7 +334,7 @@ def _gatehouse(
     body.setPos(x, y, surface_z + h * 0.5)
     body.setMaterial(facade, 1)
     if colliders is not None:
-        colliders.add_box(x, y, 4.5, 4.5)
+        colliders.add_box(x, y, 4.5, 4.5, top=h + 0.37)
     arch = box_instance(parent, 2.2, 0.3, 2.8, bottom=False)
     arch.setPos(x, y + 2.3, surface_z + 1.5)
     arch.setMaterial(glass, 1)
@@ -358,10 +363,10 @@ def _dorm(
     dorm.setPos(x, y, 0.0)
     heading = angle + math.pi * 0.5
     dorm.setH(math.degrees(heading))
+    h = 8.5
     if colliders is not None:
         # Main mass + end pavilions as one covering AABB.
-        colliders.add_oriented_box(x, y, 25.0, 8.0, heading)
-    h = 8.5
+        colliders.add_oriented_box(x, y, 25.0, 8.0, heading, top=h + 0.35)
     body = box_instance(dorm, 20.0, 7.0, h, bottom=False)
     body.setPos(0.0, 0.0, surface_z + h * 0.5)
     body.setMaterial(facade, 1)
@@ -398,7 +403,7 @@ def _clock_tower(
     base.setPos(x, y, surface_z + 1.75)
     base.setMaterial(facade, 1)
     if colliders is not None:
-        colliders.add_box(x, y, 4.0, 4.0)
+        colliders.add_box(x, y, 4.0, 4.0, top=11.72)
     mid = box_instance(parent, 3.0, 3.0, 5.5, bottom=False)
     mid.setPos(x, y, surface_z + 3.5 + 2.75)
     mid.setMaterial(facade, 1)

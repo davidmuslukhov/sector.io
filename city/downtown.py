@@ -214,7 +214,8 @@ def _highrise(
     podium.setPos(x, y, surface_z + podium_h * 0.5)
     podium.setMaterial(podium_mat, 1)
     if colliders is not None:
-        colliders.add_box(x, y, sx + 0.35, sy + 0.35)
+        # Crown cap sits at ``height``; treat that as the walkable roof.
+        colliders.add_box(x, y, sx + 0.35, sy + 0.35, top=height)
     if loot_sites is not None:
         loot_sites.append((x, y, sx + 0.35, sy + 0.35))
 

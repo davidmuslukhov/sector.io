@@ -2,6 +2,11 @@
 
 Uses axis-aligned rects (buildings) and circles (tree trunks) in a spatial
 hash so each frame only tests nearby obstacles — not the whole city.
+
+Building rects carry an optional walkable roof height (relative to the road
+surface). Callers that pass ``clear_above`` skip roofs at or below that
+altitude so a gliding / jumping ped can land on top instead of being pushed
+away as if the prism were infinitely tall.
 """
 
 from __future__ import annotations
@@ -9,9 +14,12 @@ from __future__ import annotations
 import math
 
 # Packed collider tuples:
-#   ("r", xmin, xmax, ymin, ymax)
-#   ("c", x, y, radius, 0.0)
-Collider = tuple[str, float, float, float, float]
+#   ("r", xmin, xmax, ymin, ymax, top)  — top relative to road surface; inf = solid wall
+#   ("c", x, y, radius, 0.0, 0.0)       — trunks; always solid, never walkable
+Collider = tuple[str, float, float, float, float, float]
+
+# Roofs at/below feet + this pad are treated as clear (stand / glide over).
+_ROOF_CLEAR_PAD = 0.05
 
 
 class CollisionWorld:
@@ -29,17 +37,33 @@ class CollisionWorld:
     def count(self) -> int:
         return self._count
 
-    def add_rect(self, xmin: float, xmax: float, ymin: float, ymax: float) -> None:
+    def add_rect(
+        self,
+        xmin: float,
+        xmax: float,
+        ymin: float,
+        ymax: float,
+        *,
+        top: float = math.inf,
+    ) -> None:
         if xmax <= xmin or ymax <= ymin:
             return
-        col: Collider = ("r", xmin, xmax, ymin, ymax)
+        col: Collider = ("r", xmin, xmax, ymin, ymax, top)
         self._insert(col, xmin, xmax, ymin, ymax)
         self._count += 1
 
-    def add_box(self, cx: float, cy: float, sx: float, sy: float) -> None:
+    def add_box(
+        self,
+        cx: float,
+        cy: float,
+        sx: float,
+        sy: float,
+        *,
+        top: float = math.inf,
+    ) -> None:
         """Axis-aligned box centred at ``(cx, cy)`` with full sizes ``sx``×``sy``."""
         hx, hy = sx * 0.5, sy * 0.5
-        self.add_rect(cx - hx, cx + hx, cy - hy, cy + hy)
+        self.add_rect(cx - hx, cx + hx, cy - hy, cy + hy, top=top)
 
     def add_oriented_box(
         self,
@@ -48,6 +72,8 @@ class CollisionWorld:
         sx: float,
         sy: float,
         heading_rad: float,
+        *,
+        top: float = math.inf,
     ) -> None:
         """World AABB covering a Panda-style yawed box (local X/Y sizes)."""
         hx, hy = sx * 0.5, sy * 0.5
@@ -58,12 +84,12 @@ class CollisionWorld:
         for lx, ly in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)):
             xs.append(cx + lx * c - ly * s)
             ys.append(cy + lx * s + ly * c)
-        self.add_rect(min(xs), max(xs), min(ys), max(ys))
+        self.add_rect(min(xs), max(xs), min(ys), max(ys), top=top)
 
     def add_circle(self, x: float, y: float, radius: float) -> None:
         if radius <= 0.0:
             return
-        col: Collider = ("c", x, y, radius, 0.0)
+        col: Collider = ("c", x, y, radius, 0.0, 0.0)
         self._insert(col, x - radius, x + radius, y - radius, y + radius)
         self._count += 1
 
@@ -117,6 +143,20 @@ class CollisionWorld:
                     out.append(col)
         return out
 
+    def roof_at(self, x: float, y: float) -> float:
+        """Highest finite roof under ``(x, y)``, relative to the road surface.
+
+        Returns ``0.0`` when standing on open ground (no walkable roof).
+        """
+        candidates = self._gather_candidates(x, y, 0.01)
+        best = 0.0
+        for kind, a, b, c, d, top in candidates:
+            if kind != "r" or not math.isfinite(top):
+                continue
+            if a <= x <= b and c <= y <= d and top > best:
+                best = top
+        return best
+
     def resolve_circle(
         self,
         x: float,
@@ -124,17 +164,26 @@ class CollisionWorld:
         radius: float,
         *,
         iterations: int = 3,
+        clear_above: float | None = None,
     ) -> tuple[float, float, bool]:
-        """Push a circle out of overlapping static colliders. Returns hit flag."""
+        """Push a circle out of overlapping static colliders. Returns hit flag.
+
+        When ``clear_above`` is set, rects whose roof is at or below that
+        altitude (relative to the road surface) are ignored so the ped can
+        stand or glide on top of them.
+        """
         # Gather once; positions move only slightly across iterations.
         candidates = self._gather_candidates(x, y, radius)
         if not candidates:
             return x, y, False
         hit = False
+        clear = None if clear_above is None else clear_above + _ROOF_CLEAR_PAD
         for _ in range(iterations):
             moved = False
-            for kind, a, b, c, d in candidates:
+            for kind, a, b, c, d, top in candidates:
                 if kind == "r":
+                    if clear is not None and top <= clear:
+                        continue
                     # Closest point on AABB → circle.
                     qx = min(max(x, a), b)
                     qy = min(max(y, c), d)
@@ -166,7 +215,7 @@ class CollisionWorld:
                         else:
                             y = d + radius
                 else:
-                    # Circle vs circle.
+                    # Circle vs circle (always solid).
                     ox, oy, orad = a, b, c
                     dx = x - ox
                     dy = y - oy

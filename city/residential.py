@@ -268,8 +268,10 @@ def _townhouse(
     base = box_instance(parent, sx + 0.1, sy + 0.1, _BASEMENT_H, bottom=False)
     base.setPos(cx, cy, surface_z + _BASEMENT_H * 0.5)
     base.setMaterial(basement_mat, 1)
+    # Roof slab top is the walkable surface for parachute landings.
+    roof_top = body_h + 0.6
     if colliders is not None:
-        colliders.add_box(cx, cy, sx + 0.1, sy + 0.1)
+        colliders.add_box(cx, cy, sx + 0.1, sy + 0.1, top=roof_top)
     if loot_sites is not None:
         loot_sites.append((cx, cy, sx + 0.1, sy + 0.1))
 
