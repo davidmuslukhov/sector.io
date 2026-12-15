@@ -27,8 +27,10 @@ _COLOURS: tuple[tuple[float, float, float], ...] = (
 # NPC sedan footprint (local X width × local Y length), after CAR_MESH_SCALE.
 _CAR_WIDTH = 0.56 * CAR_MESH_SCALE
 _CAR_LENGTH = 1.2 * CAR_MESH_SCALE
-_CORNER_CLEAR = 2.8 * CAR_MESH_SCALE
-_MIN_SPACING = 9.0 * CAR_MESH_SCALE
+# Curb layout stays in world units — scaling these with the mesh ate the
+# mid-block parkable length (~block size minus clearances) and spawned none.
+_CORNER_CLEAR = 2.8
+_MIN_SPACING = 9.0
 _ENTER_REACH = 2.8 * CAR_MESH_SCALE
 
 

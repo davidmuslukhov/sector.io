@@ -64,6 +64,13 @@ from city.parked_cars import (
     nearest_parked_car,
     resolve_against_parked,
 )
+from city.racing import (
+    RaceManager,
+    build_race_barriers,
+    format_race_time,
+    load_best_place,
+    load_best_time,
+)
 from city.passenger import PassengerActor
 from city.pedestrians import NpcPedestrians
 from city.player import (
@@ -262,6 +269,7 @@ class CityApp(ShowBase):
         self.camNode.setCameraMask(BitMask32.bit(0))
         self._playing = False
         self._free_roam = False
+        self._racing = False
         self._in_vehicle = False
         self._driven_parked: ParkedCar | None = None
         self._map_mode = False
@@ -302,6 +310,8 @@ class CityApp(ShowBase):
         self._last_headlight_boost = -1.0
         self._taxi_high_score = self._load_score_file(_HIGHSCORE_PATH)
         self._freeroam_high_score = self._load_score_file(_FREEROAM_HIGHSCORE_PATH)
+        self._race_best_time = load_best_time()
+        self._race_best_place = load_best_place()
         self._loot_footprints: list[tuple[float, float, float, float]] = []
 
         self._world = self.render.attachNewNode("world")
@@ -324,6 +334,7 @@ class CityApp(ShowBase):
         self._spawn_player_pedestrian()
         self._setup_gps()
         self._spawn_npc_traffic()
+        self._spawn_race_mode()
         self._spawn_pedestrians()
         self._spawn_enforcement()
         self._build_lighting()
@@ -362,6 +373,10 @@ class CityApp(ShowBase):
             self._enforcement_flash.hide()
         if hasattr(self, "_prompt_hud"):
             self._prompt_hud.hide()
+        if hasattr(self, "_race_hud"):
+            self._race_hud.hide()
+        if hasattr(self, "_race_banner"):
+            self._race_banner.hide()
         if hasattr(self, "_loot"):
             self._loot.hide()
         self._cancel_receipt(roll_next=False)
@@ -373,8 +388,8 @@ class CityApp(ShowBase):
         DirectLabel(
             text="Crazy Taxi",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.38),
-            scale=0.16,
+            pos=(0.0, 0.0, 0.48),
+            scale=0.14,
             text_fg=(0.08, 0.08, 0.1, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -383,8 +398,8 @@ class CityApp(ShowBase):
         DirectLabel(
             text=f"Taxi High Score  ${self._taxi_high_score:.0f}",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.16),
-            scale=0.055,
+            pos=(0.0, 0.0, 0.28),
+            scale=0.048,
             text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -393,8 +408,32 @@ class CityApp(ShowBase):
         DirectLabel(
             text=f"Free Roam High Score  ${self._freeroam_high_score:.0f}",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.06),
-            scale=0.055,
+            pos=(0.0, 0.0, 0.20),
+            scale=0.048,
+            text_fg=(0.22, 0.22, 0.26, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+            relief=None,
+        )
+        race_time = format_race_time(self._race_best_time)
+        race_place = (
+            f"P{self._race_best_place}" if self._race_best_place >= 1 else "—"
+        )
+        DirectLabel(
+            text=f"Race Best Time  {race_time}",
+            parent=self._title_root,
+            pos=(0.0, 0.0, 0.12),
+            scale=0.048,
+            text_fg=(0.22, 0.22, 0.26, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+            relief=None,
+        )
+        DirectLabel(
+            text=f"Race Best Place  {race_place}",
+            parent=self._title_root,
+            pos=(0.0, 0.0, 0.04),
+            scale=0.048,
             text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -404,7 +443,7 @@ class CityApp(ShowBase):
             text="Start Driving",
             parent=self._title_root,
             pos=(0.0, 0.0, -0.12),
-            scale=0.07,
+            scale=0.065,
             pad=(0.45, 0.28),
             text_fg=(1.0, 1.0, 1.0, 1),
             text_align=TextNode.ACenter,
@@ -416,8 +455,8 @@ class CityApp(ShowBase):
         DirectButton(
             text="Free Roam",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.28),
-            scale=0.07,
+            pos=(0.0, 0.0, -0.26),
+            scale=0.065,
             pad=(0.45, 0.28),
             text_fg=(1.0, 1.0, 1.0, 1),
             text_align=TextNode.ACenter,
@@ -427,10 +466,23 @@ class CityApp(ShowBase):
             command=self._start_free_roam,
         )
         DirectButton(
+            text="Racing",
+            parent=self._title_root,
+            pos=(0.0, 0.0, -0.40),
+            scale=0.065,
+            pad=(0.45, 0.28),
+            text_fg=(1.0, 1.0, 1.0, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0.85, 0.25, 0.18, 1),
+            relief=1,
+            borderWidth=(0.03, 0.03),
+            command=self._start_racing,
+        )
+        DirectButton(
             text="Map View",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.44),
-            scale=0.07,
+            pos=(0.0, 0.0, -0.54),
+            scale=0.065,
             pad=(0.45, 0.28),
             text_fg=(0.12, 0.1, 0.05, 1),
             text_align=TextNode.ACenter,
@@ -478,6 +530,7 @@ class CityApp(ShowBase):
             return
         self._playing = True
         self._free_roam = False
+        self._racing = False
         self._in_vehicle = True
         self._driven_parked = None
         self._cash = 0.0
@@ -514,6 +567,7 @@ class CityApp(ShowBase):
             return
         self._playing = True
         self._free_roam = True
+        self._racing = False
         self._in_vehicle = False
         self._driven_parked = None
         self._in_plane = False
@@ -606,6 +660,114 @@ class CityApp(ShowBase):
         if hasattr(self, "_gps_hud"):
             self._gps_hud.hide()
         self._minimap.hide()
+        self._world.hide()
+        self._show_title_screen()
+
+    def _start_racing(self) -> None:
+        if self._playing or self._map_mode:
+            return
+        if not hasattr(self, "_race"):
+            return
+        self._playing = True
+        self._free_roam = False
+        self._racing = True
+        self._in_vehicle = True
+        self._driven_parked = None
+        self._car_speed = 0.0
+        self._camera_shake = 0.0
+        self._fare_phase = "idle"
+        self._cancel_receipt(roll_next=False)
+        self._pickup_zone.hide()
+        self._dropoff_zone.hide()
+        if hasattr(self, "_freeroam_dest_zone"):
+            self._freeroam_dest_zone.hide()
+        self._passenger.clear()
+        if hasattr(self, "_gps"):
+            self._gps.clear()
+        if hasattr(self, "_gps_guidance"):
+            self._gps_guidance.clear()
+        self._player_car.show()
+        self._player_ped.hide()
+        if hasattr(self, "_loot"):
+            self._loot.hide()
+        if hasattr(self, "_enforcement"):
+            self._enforcement.reset()
+        # Pause city traffic so the ring stays clear for the race pack.
+        if hasattr(self, "_npc_traffic"):
+            self._npc_traffic._root.hide()
+        self._dismiss_title()
+        self._world.show()
+        self._apply_current_atmosphere(update_sky=True)
+        self._clock_text.show()
+        self._race.begin(self._player_car)
+        self._reset_chase_camera(on_foot=False)
+        self._bind_controls()
+        if hasattr(self, "_score_hud"):
+            self._score_hud.hide()
+        if hasattr(self, "_gps_hud"):
+            self._gps_hud.hide()
+        if hasattr(self, "_fare_hud"):
+            self._fare_hud.hide()
+        if hasattr(self, "_patrol_hud"):
+            self._patrol_hud.hide()
+        if hasattr(self, "_pursuit_hud"):
+            self._pursuit_hud.hide()
+        if hasattr(self, "_prompt_hud"):
+            self._set_prompt_hud_text("R restart · Backspace menu")
+            self._prompt_hud.show()
+        if hasattr(self, "_race_hud"):
+            self._race_hud.show()
+        if hasattr(self, "_race_banner"):
+            self._race_banner.show()
+        self._minimap.show()
+        self._minimap.update(self._camera_target())
+        self._update_camera()
+        if not self.taskMgr.hasTaskNamed("time-of-day"):
+            self.taskMgr.add(self._time_task, "time-of-day")
+
+    def _restart_race(self) -> None:
+        if not (self._playing and self._racing):
+            return
+        self._car_speed = 0.0
+        self._camera_shake = 0.0
+        self._race.restart(self._player_car)
+        self._reset_chase_camera(on_foot=False)
+        if hasattr(self, "_prompt_hud"):
+            self._set_prompt_hud_text("R restart · Backspace menu")
+
+    def _exit_racing(self) -> None:
+        if not (self._playing and self._racing):
+            return
+        self._playing = False
+        self._racing = False
+        self._in_vehicle = False
+        self._car_speed = 0.0
+        self._race.end()
+        self._race_best_time = self._race.best_time
+        self._race_best_place = self._race.best_place
+        if hasattr(self, "_npc_traffic"):
+            self._npc_traffic._root.show()
+        self._ignore_controls()
+        if self.taskMgr.hasTaskNamed("drive-car"):
+            self.taskMgr.remove("drive-car")
+        if self.taskMgr.hasTaskNamed("drag-camera"):
+            self.taskMgr.remove("drag-camera")
+        if hasattr(self, "_prompt_hud"):
+            self._prompt_hud.hide()
+        if hasattr(self, "_race_hud"):
+            self._race_hud.hide()
+        if hasattr(self, "_race_banner"):
+            self._race_banner.hide()
+        if hasattr(self, "_score_hud"):
+            self._score_hud.hide()
+        if hasattr(self, "_gps_hud"):
+            self._gps_hud.hide()
+        self._minimap.hide()
+        # Restore taxi to arterial spawn for other modes.
+        mid = self._arterial_center
+        self._player_car.setPos(mid, mid, self._road_surface_z)
+        self._player_car.setH(0.0)
+        self._player_car.show()
         self._world.hide()
         self._show_title_screen()
 
@@ -1187,6 +1349,30 @@ class CityApp(ShowBase):
         )
         self._prompt_hud_text = ""
         self._prompt_hud.hide()
+        self._race_hud = OnscreenText(
+            text="",
+            parent=self.a2dTopLeft,
+            pos=(0.06, -0.08),
+            scale=0.045,
+            fg=(0.08, 0.1, 0.12, 0.95),
+            shadow=(1.0, 1.0, 1.0, 0.55),
+            align=TextNode.ALeft,
+            mayChange=True,
+        )
+        self._race_hud_text = ""
+        self._race_hud.hide()
+        self._race_banner = OnscreenText(
+            text="",
+            parent=self.aspect2d,
+            pos=(0.0, 0.35),
+            scale=0.12,
+            fg=(1.0, 0.92, 0.2, 1.0),
+            shadow=(0.0, 0.0, 0.0, 0.7),
+            align=TextNode.ACenter,
+            mayChange=True,
+        )
+        self._race_banner_text = ""
+        self._race_banner.hide()
         # Screen-center crosshair while the Free Roam pistol is drawn.
         self._crosshair = OnscreenText(
             text="+",
@@ -1537,8 +1723,34 @@ class CityApp(ShowBase):
         if not self.taskMgr.hasTaskNamed("npc-traffic"):
             self.taskMgr.add(self._npc_traffic_task, "npc-traffic")
 
+    def _spawn_race_mode(self) -> None:
+        """Race-only barriers, NPC pack, and finish stripe (hidden until Racing)."""
+        self._race_barriers = build_race_barriers(
+            highway_half=_HIGHWAY_HALF,
+            highway_width=_HIGHWAY_WIDTH,
+            corner_r=_HIGHWAY_CORNER_R,
+            corner_segs=_HIGHWAY_CORNER_SEGS,
+            arterial_x=self._arterial_center,
+            arterial_y=self._arterial_center,
+        )
+        self._race = RaceManager(
+            self._world,
+            self._gps_graph,
+            highway_half=_HIGHWAY_HALF,
+            highway_width=_HIGHWAY_WIDTH,
+            corner_r=_HIGHWAY_CORNER_R,
+            corner_segs=_HIGHWAY_CORNER_SEGS,
+            arterial_x=self._arterial_center,
+            arterial_y=self._arterial_center,
+            surface_z=self._road_surface_z,
+            barriers=self._race_barriers,
+        )
+
     def _npc_traffic_task(self, task):
         if not (self._playing or self._map_mode):
+            return task.cont
+        # Racing pauses the city fleet; race NPCs tick from _drive_task.
+        if self._racing:
             return task.cont
         dt = min(self.clock.getDt(), 0.05)
         player_x = player_y = None
@@ -1864,6 +2076,10 @@ class CityApp(ShowBase):
             self.accept("Q", self._toggle_gun)
             self.accept("mouse3", self._on_rmb)
             self.accept("backspace", self._exit_free_roam)
+        elif self._racing:
+            self.accept("r", self._restart_race)
+            self.accept("R", self._restart_race)
+            self.accept("backspace", self._exit_racing)
         else:
             self.accept("r", self._roll_new_fare)
             self.accept("R", self._roll_new_fare)
@@ -2331,7 +2547,9 @@ class CityApp(ShowBase):
         else:
             self._vehicle_tick(dt)
 
-        if self._free_roam:
+        if self._racing:
+            self._tick_race(dt)
+        elif self._free_roam:
             if hasattr(self, "_gun"):
                 shake = self._gun.update(dt, getattr(self, "_npc_pedestrians", None))
                 if shake > 0.0:
@@ -2382,6 +2600,42 @@ class CityApp(ShowBase):
         self._minimap.update(self._camera_target())
         self._update_camera()
         return task.cont
+
+    def _tick_race(self, dt: float) -> None:
+        vehicle = self._player_car
+        hud = self._race.update(
+            dt,
+            player_x=vehicle.getX(),
+            player_y=vehicle.getY(),
+            player_speed=self._car_speed,
+        )
+        self._race_best_time = self._race.best_time
+        self._race_best_place = self._race.best_place
+        status = (
+            f"Lap {hud.lap}/{hud.total_laps}   "
+            f"P{hud.place}/{hud.field_size}   "
+            f"{format_race_time(hud.elapsed)}"
+        )
+        if status != self._race_hud_text:
+            self._race_hud_text = status
+            self._race_hud.setText(status)
+
+        banner = hud.countdown_label
+        if hud.wrong_way and hud.phase == "racing":
+            banner = "WRONG WAY"
+        if banner != self._race_banner_text:
+            self._race_banner_text = banner
+            self._race_banner.setText(banner)
+        if banner:
+            self._race_banner.show()
+        else:
+            self._race_banner.hide()
+
+        if hud.prompt and hasattr(self, "_prompt_hud"):
+            self._set_prompt_hud_text(hud.prompt)
+
+        if self._camera_shake > 0.0:
+            self._camera_shake = max(0.0, self._camera_shake - dt)
 
     def _parachute_tick(self, dt: float) -> None:
         """Steer a deployed chute with WASD until touchdown (ground or roof)."""
@@ -2563,6 +2817,12 @@ class CityApp(ShowBase):
 
     def _vehicle_tick(self, dt: float) -> None:
         vehicle = self._active_vehicle()
+        # Freeze the taxi on the grid until the race countdown ends.
+        if self._racing and hasattr(self, "_race") and not self._race.input_allowed:
+            self._car_speed = 0.0
+            self._last_hit_solid = False
+            return
+
         on_road = self._is_on_road(vehicle.getX(), vehicle.getY())
         speed_cap = _CAR_MAX_SPEED if on_road else _CAR_MAX_SPEED * _CAR_OFFROAD_SPEED_SCALE
         reverse_cap = speed_cap * 0.45
@@ -2638,31 +2898,41 @@ class CityApp(ShowBase):
                 hit_solid = True
                 step_dx = 0.0
                 step_dy = 0.0
-            x, y, parked_hit = resolve_against_parked(
-                x, y, radius, self._parked_car_list, ignore=ignore
-            )
-            if parked_hit:
-                hit_solid = True
-                step_dx = 0.0
-                step_dy = 0.0
-            x, y, plane_hit = resolve_against_plane(
-                x,
-                y,
-                radius,
-                self._plane,
-                ignore=self._in_plane or self._plane_alt > 0.05,
-            )
-            if plane_hit:
-                hit_solid = True
-                step_dx = 0.0
-                step_dy = 0.0
+            if self._racing and hasattr(self, "_race_barriers"):
+                x, y, race_hit = self._race_barriers.resolve_circle(x, y, radius)
+                if race_hit:
+                    hit_solid = True
+                    step_dx = 0.0
+                    step_dy = 0.0
+            if not self._racing:
+                x, y, parked_hit = resolve_against_parked(
+                    x, y, radius, self._parked_car_list, ignore=ignore
+                )
+                if parked_hit:
+                    hit_solid = True
+                    step_dx = 0.0
+                    step_dy = 0.0
+                x, y, plane_hit = resolve_against_plane(
+                    x,
+                    y,
+                    radius,
+                    self._plane,
+                    ignore=self._in_plane or self._plane_alt > 0.05,
+                )
+                if plane_hit:
+                    hit_solid = True
+                    step_dx = 0.0
+                    step_dy = 0.0
 
         if x < x_lo or x > x_hi or y < y_lo or y > y_hi:
             hit_solid = True
         x = max(x_lo, min(x_hi, x))
         y = max(y_lo, min(y_hi, y))
         # Soft bump off NPC traffic (they stay on their centerline path).
-        nx, ny = self._npc_traffic.soft_push_player(x, y, radius)
+        if self._racing and hasattr(self, "_race"):
+            nx, ny = self._race.soft_push_player(x, y, radius)
+        else:
+            nx, ny = self._npc_traffic.soft_push_player(x, y, radius)
         if abs(nx - x) > 1e-5 or abs(ny - y) > 1e-5:
             hit_solid = True
             x, y = nx, ny
