@@ -177,6 +177,16 @@ _ON_ROAD_PAD = 0.22
 # Step-out distance from a driven curb car (passenger side).
 _CAR_EXIT_SIDE = 1.15 * CAR_MESH_SCALE
 
+# Racing profile: snappier than taxi without rewriting Free Roam feel.
+_RACE_MAX_SPEED = 26.5
+_RACE_ACCEL = 46.0
+_RACE_BRAKE = 52.0
+_RACE_COAST = 16.0
+_RACE_TURN_RATE = 310.0
+_RACE_TURN_FULL_SPEED = 4.5
+_RACE_BARRIER_HIT_DAMP = 0.55
+_RACE_WORLD_HIT_DAMP = 0.35
+
 # Free Roam on-foot feel.
 _WALK_SPEED = 5.2
 _SPRINT_SPEED = 9.0
@@ -1820,6 +1830,9 @@ class CityApp(ShowBase):
     def _npc_pedestrians_task(self, task):
         if not (self._playing or self._map_mode):
             return task.cont
+        # Racing pauses sidewalk traffic so ped bumps don't break race rhythm.
+        if self._racing:
+            return task.cont
         dt = min(self.clock.getDt(), 0.05)
         self._npc_pedestrians.update(dt)
         return task.cont
@@ -2616,6 +2629,11 @@ class CityApp(ShowBase):
             f"P{hud.place}/{hud.field_size}   "
             f"{format_race_time(hud.elapsed)}"
         )
+        if hud.gap_ahead is None:
+            if hud.phase == "racing" and not hud.finished:
+                status += "\n---"
+        else:
+            status += f"\n{hud.gap_ahead:+.1f}s"
         if status != self._race_hud_text:
             self._race_hud_text = status
             self._race_hud.setText(status)
@@ -2623,6 +2641,12 @@ class CityApp(ShowBase):
         banner = hud.countdown_label
         if hud.wrong_way and hud.phase == "racing":
             banner = "WRONG WAY"
+        elif not banner and hud.lap_split_label:
+            banner = hud.lap_split_label
+        if hud.finished and banner.startswith("FINISHED") and hud.finish_pb_delta is not None:
+            delta = hud.finish_pb_delta
+            sign = "+" if delta >= 0.0 else "-"
+            banner = f"{banner}  (PB {sign}{format_race_time(abs(delta))})"
         if banner != self._race_banner_text:
             self._race_banner_text = banner
             self._race_banner.setText(banner)
@@ -2823,8 +2847,16 @@ class CityApp(ShowBase):
             self._last_hit_solid = False
             return
 
+        racing = bool(self._racing)
+        max_speed = _RACE_MAX_SPEED if racing else _CAR_MAX_SPEED
+        accel = _RACE_ACCEL if racing else _CAR_ACCEL
+        brake = _RACE_BRAKE if racing else _CAR_BRAKE
+        coast = _RACE_COAST if racing else _CAR_COAST
+        turn_rate = _RACE_TURN_RATE if racing else _CAR_TURN_RATE
+        turn_full = _RACE_TURN_FULL_SPEED if racing else _CAR_TURN_FULL_SPEED
+
         on_road = self._is_on_road(vehicle.getX(), vehicle.getY())
-        speed_cap = _CAR_MAX_SPEED if on_road else _CAR_MAX_SPEED * _CAR_OFFROAD_SPEED_SCALE
+        speed_cap = max_speed if on_road else max_speed * _CAR_OFFROAD_SPEED_SCALE
         reverse_cap = speed_cap * 0.45
 
         throttle = 0.0
@@ -2835,17 +2867,17 @@ class CityApp(ShowBase):
 
         if throttle > 0.0:
             self._car_speed = min(
-                speed_cap, self._car_speed + _CAR_ACCEL * throttle * dt
+                speed_cap, self._car_speed + accel * throttle * dt
             )
         elif throttle < 0.0:
             self._car_speed = max(
                 -reverse_cap,
-                self._car_speed + _CAR_BRAKE * throttle * dt,
+                self._car_speed + brake * throttle * dt,
             )
         elif self._car_speed > 0.0:
-            self._car_speed = max(0.0, self._car_speed - _CAR_COAST * dt)
+            self._car_speed = max(0.0, self._car_speed - coast * dt)
         elif self._car_speed < 0.0:
-            self._car_speed = min(0.0, self._car_speed + _CAR_COAST * dt)
+            self._car_speed = min(0.0, self._car_speed + coast * dt)
 
         # Drop immediately to the off-road cap when leaving asphalt at speed.
         if self._car_speed > speed_cap:
@@ -2865,8 +2897,8 @@ class CityApp(ShowBase):
         steer = max(-1.0, min(1.0, steer))
         if steer != 0.0 and abs(self._car_speed) > 0.08:
             # Full turn authority comes on quickly; reverse flips steer direction.
-            speed_factor = min(1.0, abs(self._car_speed) / _CAR_TURN_FULL_SPEED)
-            turn = steer * _CAR_TURN_RATE * speed_factor * dt
+            speed_factor = min(1.0, abs(self._car_speed) / turn_full)
+            turn = steer * turn_rate * speed_factor * dt
             if self._car_speed < 0.0:
                 turn = -turn
             vehicle.setH(vehicle.getH() + turn)
@@ -2888,28 +2920,29 @@ class CityApp(ShowBase):
         step_dx = dx / steps
         step_dy = dy / steps
         radius = _CAR_COLLIDE_RADIUS
-        hit_solid = False
+        hit_world = False
+        hit_barrier = False
         ignore = self._driven_parked
         for _ in range(steps):
             x += step_dx
             y += step_dy
             x, y, hit = self._colliders.resolve_circle(x, y, radius)
             if hit:
-                hit_solid = True
+                hit_world = True
                 step_dx = 0.0
                 step_dy = 0.0
-            if self._racing and hasattr(self, "_race_barriers"):
+            if racing and hasattr(self, "_race_barriers"):
                 x, y, race_hit = self._race_barriers.resolve_circle(x, y, radius)
                 if race_hit:
-                    hit_solid = True
+                    hit_barrier = True
                     step_dx = 0.0
                     step_dy = 0.0
-            if not self._racing:
+            if not racing:
                 x, y, parked_hit = resolve_against_parked(
                     x, y, radius, self._parked_car_list, ignore=ignore
                 )
                 if parked_hit:
-                    hit_solid = True
+                    hit_world = True
                     step_dx = 0.0
                     step_dy = 0.0
                 x, y, plane_hit = resolve_against_plane(
@@ -2920,38 +2953,58 @@ class CityApp(ShowBase):
                     ignore=self._in_plane or self._plane_alt > 0.05,
                 )
                 if plane_hit:
-                    hit_solid = True
+                    hit_world = True
                     step_dx = 0.0
                     step_dy = 0.0
 
         if x < x_lo or x > x_hi or y < y_lo or y > y_hi:
-            hit_solid = True
+            hit_world = True
         x = max(x_lo, min(x_hi, x))
         y = max(y_lo, min(y_hi, y))
         # Soft bump off NPC traffic (they stay on their centerline path).
-        if self._racing and hasattr(self, "_race"):
-            nx, ny = self._race.soft_push_player(x, y, radius)
+        contact_hit = False
+        if racing and hasattr(self, "_race"):
+            nx, ny, speed_scale = self._race.soft_push_player(
+                x,
+                y,
+                radius,
+                speed=self._car_speed,
+                heading_deg=vehicle.getH(),
+            )
+            if abs(nx - x) > 1e-5 or abs(ny - y) > 1e-5 or speed_scale < 0.999:
+                contact_hit = True
+                x, y = nx, ny
+                x = max(x_lo, min(x_hi, x))
+                y = max(y_lo, min(y_hi, y))
+                self._car_speed *= speed_scale
         else:
             nx, ny = self._npc_traffic.soft_push_player(x, y, radius)
-        if abs(nx - x) > 1e-5 or abs(ny - y) > 1e-5:
-            hit_solid = True
-            x, y = nx, ny
-            x = max(x_lo, min(x_hi, x))
-            y = max(y_lo, min(y_hi, y))
-        if hit_solid:
+            if abs(nx - x) > 1e-5 or abs(ny - y) > 1e-5:
+                contact_hit = True
+                x, y = nx, ny
+                x = max(x_lo, min(x_hi, x))
+                y = max(y_lo, min(y_hi, y))
+        hit_solid = hit_world or hit_barrier or contact_hit
+        if hit_world:
+            self._car_speed *= _RACE_WORLD_HIT_DAMP if racing else 0.35
+        elif hit_barrier and racing:
+            self._car_speed *= _RACE_BARRIER_HIT_DAMP
+        elif hit_barrier or (contact_hit and not racing):
             self._car_speed *= 0.35
         self._last_hit_solid = hit_solid
         vehicle.setPos(x, y, self._road_surface_z)
         # Pedestrians don't block the car — they get knocked down instead.
-        shake = self._npc_pedestrians.hit_by_vehicle(
-            x,
-            y,
-            radius,
-            speed=self._car_speed,
-            heading_deg=vehicle.getH(),
-        )
-        if shake > 0.0:
-            self._camera_shake = max(self._camera_shake, shake)
+        # Skip during racing so sidewalk clutter cannot interrupt the pack.
+        if not racing and hasattr(self, "_npc_pedestrians"):
+            shake = self._npc_pedestrians.hit_by_vehicle(
+                x,
+                y,
+                radius,
+                speed=self._car_speed,
+                heading_deg=vehicle.getH(),
+            )
+            if shake > 0.0:
+                self._camera_shake = max(self._camera_shake, shake)
         if self._driven_parked is not None:
             self._driven_parked.sync_from_node()
 

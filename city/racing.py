@@ -19,10 +19,11 @@ _RACER_COUNT = 5
 _COUNTDOWN_BEAT = 1.0
 _GO_HOLD = 0.85
 # Lane convention matches npc_traffic: left-normal * lane; negative = right / inside.
+# Pass/line offsets must exceed ~2× collide radius (~1.64) or soft-sep aborts overtakes.
 _DRIVE_LANE = -0.55
-_LINE_LANE = -0.95  # inside racing line through corners
+_LINE_LANE = -1.45  # inside racing line / inside pass
 _STRAIGHT_LANE = -0.35
-_PASS_LANE = 0.55  # outside (left of travel) for overtakes
+_PASS_LANE = 1.25  # outside pass — ~1.8m from drive lane
 _FILLET_RADIUS = 2.8
 _FILLET_SAMPLES = 10
 _COLLIDE_RADIUS = 0.42 * CAR_MESH_SCALE
@@ -30,16 +31,20 @@ _GRID_SPACING = 4.6
 _BASE_CRUISE = 22.5
 _CRUISE_SPREAD = 2.8
 _RUBBER_CATCHUP = 1.12
-_RUBBER_EASE = 0.92
+_RUBBER_EASE = 0.97
 _RUBBER_GAP = 35.0
 _RUBBER_SOFT = 18.0
 
 # Tuned closer to the player taxi so packs don't feel glued or floaty.
 _ACCEL = 26.0
 _LAUNCH_ACCEL = 34.0
-_BRAKE = 32.0
-_COAST_BRAKE = 5.5
+_OVERTAKE_ACCEL = 44.0
+_OVERTAKE_SPEED_MULT = 1.18  # burst above cruise while completing a pass
+_BRAKE = 36.0
+_HARD_BRAKE = 52.0
+_COAST_BRAKE = 7.0
 _SPEED_FILTER_HZ = 3.2
+_SPEED_FILTER_BRAKE_HZ = 7.5  # snap speed_cmd down when lifting / yielding
 _YAW_FILTER_HZ = 8.0
 _MAX_STEER_RATE = 125.0
 _LOOK_AHEAD_TIME = 0.55
@@ -55,13 +60,28 @@ _LATERAL_PULL = 0.38
 _LATERAL_SOFT = 0.16
 _PATH_TANGENT_BLEND = 0.35
 _LANE_BLEND_HZ = 2.8
-_FOLLOW_TIME_GAP = 0.38
-_FOLLOW_MIN_GAP = 2.4
+_PASS_LANE_BLEND_HZ = 6.5  # snap into the pass lane once committed
+_FOLLOW_TIME_GAP = 0.30
+_FOLLOW_MIN_GAP = 2.05
 _FOLLOW_RANGE = 16.0
 _OVERTAKE_RANGE = 11.0
+_PASS_CLEAR_LAT = 0.45  # ignore cars this far from the target lane
 _WRONG_WAY_SECONDS = 1.1
+_LAP_SPLIT_HOLD = 2.0
+_CONTACT_STUN = 0.55
+_RECOVER_HOLD = 0.85
+_SLIPSTREAM_RANGE = 7.5
+_SLIPSTREAM_BOOST = 1.09
+_PASS_CORNER_ABORT = 0.55  # sharpness above this → don't start / abort dive
+_PASS_COOLDOWN = 1.45
+_SWITCHBACK_HOLD = 2.4
 _BARRIER_THICK = 0.65
 _ARTERIAL_SEAL = 3.6
+
+# Driver roles: how the same tools get used.
+_STYLE_ATTACKER = "attacker"
+_STYLE_BLOCKER = "blocker"
+_STYLE_SMOOTH = "smooth"
 
 _RACER_COLOURS: tuple[tuple[float, float, float], ...] = (
     (0.85, 0.15, 0.12),
@@ -89,6 +109,9 @@ class RaceHudState:
     finish_place: int
     finish_time: float
     prompt: str
+    gap_ahead: float | None = None  # seconds to car ahead; None if leading
+    lap_split_label: str = ""
+    finish_pb_delta: float | None = None  # finish_time - previous best; None if no PB
 
 
 @dataclass
@@ -101,10 +124,20 @@ class _Racer:
     aggression: float = 0.5  # following gap + overtake hunger
     patience: float = 0.5  # how long before attempting a pass
     launch_delay: float = 0.0
+    style: str = _STYLE_SMOOTH  # attacker | blocker | smooth
     lane: float = _DRIVE_LANE
     lane_target: float = _DRIVE_LANE
     pass_timer: float = 0.0
+    pass_target_dist: float = -1.0  # race distance of the car we're overtaking
     blocked_t: float = 0.0
+    contact_stun: float = 0.0
+    recover_t: float = 0.0
+    pass_cooldown_t: float = 0.0
+    pass_cooldown_side: float = 0.0
+    switchback_t: float = 0.0
+    switchback_lane: float = _PASS_LANE
+    catchup: float = 0.0  # 0..1 rubber catch-up intent
+    lead_ease: float = 0.0  # 0..1 lead-ease intent (safer line / earlier brake)
     speed: float = 0.0
     speed_cmd: float = 0.0
     heading: float = 0.0
@@ -371,20 +404,21 @@ class RaceManager:
         )
         self._finish_stripe.hide()
 
-        # Distinct driver profiles so the pack doesn't drive identically.
+        # Distinct roles so the pack races differently, not just at different speeds.
+        # (skill, personality, aggression, patience, launch, style)
         profiles = (
-            (0.96, 0.78, 0.85, 0.35, 0.08),  # skill, personality, aggression, patience, launch
-            (1.05, 1.02, 0.55, 0.55, 0.16),
-            (0.90, 0.94, 0.70, 0.40, 0.05),
-            (1.10, 1.08, 0.45, 0.70, 0.22),
-            (0.98, 1.00, 0.92, 0.25, 0.12),
+            (0.96, 0.78, 0.90, 0.28, 0.08, _STYLE_ATTACKER),
+            (1.10, 1.04, 0.42, 0.68, 0.18, _STYLE_SMOOTH),
+            (0.92, 0.94, 0.58, 0.52, 0.10, _STYLE_BLOCKER),
+            (1.12, 1.08, 0.38, 0.74, 0.22, _STYLE_SMOOTH),
+            (1.00, 0.98, 0.95, 0.20, 0.05, _STYLE_ATTACKER),
         )
         self.racers: list[_Racer] = []
         for i in range(_RACER_COUNT):
             colour = _RACER_COLOURS[i % len(_RACER_COLOURS)]
             mesh = make_npc_car(self._root, colour=colour)
             mesh.hide()
-            skill, personality, aggression, patience, launch = profiles[
+            skill, personality, aggression, patience, launch, style = profiles[
                 i % len(profiles)
             ]
             base = _BASE_CRUISE + (i - 2) * (_CRUISE_SPREAD / max(1, _RACER_COUNT - 1))
@@ -398,6 +432,7 @@ class RaceManager:
                 aggression=aggression,
                 patience=patience,
                 launch_delay=launch,
+                style=style,
                 lane=start_lane,
                 lane_target=start_lane,
                 path=list(self._path),
@@ -417,6 +452,11 @@ class RaceManager:
         self._player_finish_place = 0
         self._wrong_way_t = 0.0
         self._scores_written = False
+        self._player_lane = _DRIVE_LANE
+        self._lap_start_elapsed = 0.0
+        self._last_lap_time = 0.0
+        self._lap_split_t = 0.0
+        self._finish_pb_delta: float | None = None
         self.best_time = load_best_time()
         self.best_place = load_best_place()
 
@@ -445,6 +485,11 @@ class RaceManager:
         self._player_finish_place = 0
         self._wrong_way_t = 0.0
         self._scores_written = False
+        self._player_lane = _DRIVE_LANE
+        self._lap_start_elapsed = 0.0
+        self._last_lap_time = 0.0
+        self._lap_split_t = 0.0
+        self._finish_pb_delta = None
         for i, racer in enumerate(self.racers):
             racer.node.show()
             racer.speed = 0.0
@@ -454,7 +499,16 @@ class RaceManager:
             racer.finish_time = None
             racer.lap = 0
             racer.pass_timer = 0.0
+            racer.pass_target_dist = -1.0
             racer.blocked_t = 0.0
+            racer.contact_stun = 0.0
+            racer.recover_t = 0.0
+            racer.pass_cooldown_t = 0.0
+            racer.pass_cooldown_side = 0.0
+            racer.switchback_t = 0.0
+            racer.switchback_lane = _PASS_LANE
+            racer.catchup = 0.0
+            racer.lead_ease = 0.0
             racer.braking = False
             racer.launch_delay = (0.05 + 0.04 * i + 0.08 * (1.0 - racer.aggression))
 
@@ -470,11 +524,22 @@ class RaceManager:
             racer.speed = 0.0
 
     def soft_push_player(
-        self, x: float, y: float, radius: float
-    ) -> tuple[float, float]:
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        *,
+        speed: float = 0.0,
+        heading_deg: float = 0.0,
+    ) -> tuple[float, float, float]:
+        """Separate from AI cars and return (x, y, player_speed_scale)."""
         other_r = _COLLIDE_RADIUS
+        heading = math.radians(heading_deg)
+        pvx = -math.sin(heading) * speed
+        pvy = math.cos(heading) * speed
+        speed_scale = 1.0
         for racer in self.racers:
-            if racer.node.isHidden():
+            if racer.node.isHidden() or racer.finished:
                 continue
             cx = racer.node.getX()
             cy = racer.node.getY()
@@ -485,10 +550,36 @@ class RaceManager:
             if d2 >= min_dist * min_dist or d2 < 1e-8:
                 continue
             d = math.sqrt(d2)
+            ux, uy = dx / d, dy / d
             overlap = min_dist - d
-            x += (dx / d) * overlap
-            y += (dy / d) * overlap
-        return x, y
+            # Positional separation plus a slight lateral shove so bumps glance.
+            shove = overlap + 0.08
+            x += ux * shove
+            y += uy * shove
+            rvx = racer.fwd_x * racer.speed
+            rvy = racer.fwd_y * racer.speed
+            closing = (pvx - rvx) * (-ux) + (pvy - rvy) * (-uy)
+            impact = max(0.0, closing) + overlap * 4.0
+            player_damp = max(0.42, 1.0 - min(0.55, impact * 0.045))
+            speed_scale = min(speed_scale, player_damp)
+            # Transfer hit onto the AI so the player can force a pass.
+            ai_cut = max(0.35, 1.0 - min(0.5, impact * 0.04))
+            racer.speed *= ai_cut
+            racer.speed_cmd = min(racer.speed_cmd, racer.speed)
+            racer.contact_stun = max(racer.contact_stun, _CONTACT_STUN)
+            racer.recover_t = max(racer.recover_t, _RECOVER_HOLD)
+            racer.pass_timer = 0.0
+            racer.blocked_t = 0.0
+            # Nudge AI toward the clearer side instead of re-stabbing the bumper.
+            left_nx, left_ny = -racer.fwd_y, racer.fwd_x
+            lateral = ux * left_nx + uy * left_ny
+            prefer = _PASS_LANE if lateral >= 0.0 else _LINE_LANE
+            racer.lane_target = prefer
+            nx = cx - ux * (overlap * 0.35)
+            ny = cy - uy * (overlap * 0.35)
+            nx, ny, _ = self._barriers.resolve_circle(nx, ny, _COLLIDE_RADIUS)
+            racer.node.setPos(nx, ny, self._surface_z)
+        return x, y, speed_scale
 
     def update(
         self,
@@ -503,6 +594,7 @@ class RaceManager:
             if self._countdown_t <= 0.0:
                 self.phase = "racing"
                 self.elapsed = 0.0
+                self._lap_start_elapsed = 0.0
                 self._go_t = _GO_HOLD
             self._hold_grid_speeds()
             self._sync_player_progress(player_x, player_y, advancing=False)
@@ -512,15 +604,25 @@ class RaceManager:
                 self._go_t = max(0.0, self._go_t - dt)
             if self._wrong_way_t > 0.0:
                 self._wrong_way_t = max(0.0, self._wrong_way_t - dt)
+            if self._lap_split_t > 0.0:
+                self._lap_split_t = max(0.0, self._lap_split_t - dt)
             self._sync_player_progress(player_x, player_y, advancing=True)
             self._drive_racers(dt, player_x, player_y, player_speed)
             if self._player_lap >= _TOTAL_LAPS and not self._player_finished:
                 self._finish_player()
         elif self.phase == "finished":
+            if self._lap_split_t > 0.0:
+                self._lap_split_t = max(0.0, self._lap_split_t - dt)
             # Keep NPCs that haven't finished easing to a stop on-path.
             self._drive_racers(dt, player_x, player_y, player_speed, freeze_all=True)
 
         place = self._player_place()
+        gap_ahead = None
+        if self.phase in ("racing", "finished") and not self._player_finished:
+            gap_ahead = self._gap_ahead_seconds(player_speed)
+        split_label = ""
+        if self._lap_split_t > 0.0 and self._last_lap_time > 0.0:
+            split_label = f"LAP {format_race_time(self._last_lap_time)}"
         return RaceHudState(
             phase=self.phase,
             countdown_label=self._countdown_label(),
@@ -534,6 +636,9 @@ class RaceManager:
             finish_place=self._player_finish_place,
             finish_time=self._player_finish_time,
             prompt="R restart · Backspace menu",
+            gap_ahead=gap_ahead,
+            lap_split_label=split_label,
+            finish_pb_delta=self._finish_pb_delta,
         )
 
     def maybe_update_high_scores(self) -> tuple[float, int]:
@@ -543,6 +648,10 @@ class RaceManager:
         self._scores_written = True
         time_s = self._player_finish_time
         place = self._player_finish_place
+        if self.best_time > 0.0:
+            self._finish_pb_delta = time_s - self.best_time
+        else:
+            self._finish_pb_delta = None
         if time_s > 0.0 and (self.best_time <= 0.0 or time_s < self.best_time):
             self.best_time = time_s
             save_best_time(time_s)
@@ -632,9 +741,16 @@ class RaceManager:
         self, x: float, y: float, *, advancing: bool
     ) -> None:
         s = self._nearest_progress(x, y)
+        self._player_lane = self._estimate_lane(x, y, s)
         if advancing:
             crossed = self._crossed_finish(self._player_last_s, s)
             if crossed > 0:
+                # Record split for completed laps (not the finish flag itself).
+                lap_time = self.elapsed - self._lap_start_elapsed
+                if lap_time > 0.15:
+                    self._last_lap_time = lap_time
+                    self._lap_split_t = _LAP_SPLIT_HOLD
+                self._lap_start_elapsed = self.elapsed
                 self._player_lap += crossed
                 self._wrong_way_t = 0.0
             elif crossed < 0:
@@ -657,6 +773,35 @@ class RaceManager:
         self._player_finish_place = self._player_place()
         self.phase = "finished"
         self.maybe_update_high_scores()
+
+    def _estimate_lane(self, x: float, y: float, s: float) -> float:
+        """Project world position onto path left-normal as a lane offset."""
+        pose = self._pose_at_progress(s)
+        if pose is None:
+            return _DRIVE_LANE
+        px, py, fx, fy = pose
+        left_nx, left_ny = -fy, fx
+        lateral = (x - px) * left_nx + (y - py) * left_ny
+        return max(_LINE_LANE - 0.2, min(_PASS_LANE + 0.2, _DRIVE_LANE + lateral))
+
+    def _gap_ahead_seconds(self, player_speed: float) -> float | None:
+        """Signed interval to the next car ahead; None when leading."""
+        player_dist = self._player_lap * self._loop_length + self._player_s
+        best_gap = None
+        leader_speed = abs(player_speed)
+        for racer in self.racers:
+            if racer.node.isHidden():
+                continue
+            racer_dist = racer.lap * self._loop_length + racer.progress_s
+            gap = racer_dist - player_dist
+            if gap <= 0.05:
+                continue
+            if best_gap is None or gap < best_gap:
+                best_gap = gap
+                leader_speed = max(1.5, abs(racer.speed), abs(player_speed) * 0.85)
+        if best_gap is None:
+            return None
+        return best_gap / leader_speed
 
     def _player_place(self) -> int:
         player_key = self._entrant_key(
@@ -732,6 +877,14 @@ class RaceManager:
             for r in self.racers
         ]
         for index, racer in enumerate(self.racers):
+            if racer.contact_stun > 0.0:
+                racer.contact_stun = max(0.0, racer.contact_stun - dt)
+            if racer.recover_t > 0.0:
+                racer.recover_t = max(0.0, racer.recover_t - dt)
+            if racer.pass_cooldown_t > 0.0:
+                racer.pass_cooldown_t = max(0.0, racer.pass_cooldown_t - dt)
+            if racer.switchback_t > 0.0:
+                racer.switchback_t = max(0.0, racer.switchback_t - dt)
             if freeze_all or racer.finished:
                 racer.speed = max(0.0, racer.speed - _BRAKE * dt)
                 racer.speed_cmd = racer.speed
@@ -750,7 +903,11 @@ class RaceManager:
                     self._apply_lights(racer)
                     continue
 
-                self._apply_rubber_band(racer, player_dist)
+                self._apply_pack_intent(racer, index, player_dist)
+                slip = self._slipstream_mult(
+                    racer, poses, index, player_x, player_y, player_speed
+                )
+                racer.cruise_speed *= slip
                 self._update_lane_choice(
                     racer, poses, index, player_x, player_y, player_speed, dt
                 )
@@ -758,34 +915,66 @@ class RaceManager:
                 follow = self._follow_cap(
                     racer, poses, index, player_x, player_y, player_speed
                 )
-                target = min(racer.cruise_speed, corner, follow)
-                blend = 1.0 - math.exp(-_SPEED_FILTER_HZ * dt)
+                passing = racer.pass_timer > 0.0
+                cruise = racer.cruise_speed
+                if passing:
+                    # Burst above cruise so overtakes of player / AI actually complete.
+                    # Still respect a hard traffic follow cap when the lane isn't clear yet.
+                    burst = cruise * _OVERTAKE_SPEED_MULT * (
+                        0.94 + 0.12 * racer.aggression + 0.08 * racer.catchup
+                    )
+                    target = min(burst, corner, follow)
+                else:
+                    target = min(cruise, corner, follow)
+                if racer.contact_stun > 0.0:
+                    # Brief post-bump cruise cut so packs break apart.
+                    target *= 0.72
+                elif racer.recover_t > 0.0:
+                    target *= 0.88
+                # Track targets faster when lifting so decel isn't mushy.
+                filt_hz = (
+                    _SPEED_FILTER_BRAKE_HZ
+                    if target < racer.speed_cmd - 0.75
+                    else _SPEED_FILTER_HZ
+                )
+                blend = 1.0 - math.exp(-filt_hz * dt)
                 racer.speed_cmd += (target - racer.speed_cmd) * blend
 
                 prev = racer.speed
                 if racer.speed < racer.speed_cmd:
-                    accel = _ACCEL
+                    if passing or (racer.catchup > 0.25 and target > cruise * 0.98):
+                        accel = _OVERTAKE_ACCEL * (0.9 + 0.2 * racer.skill)
+                    else:
+                        accel = _ACCEL * (0.92 + 0.16 * racer.skill)
                     if racer.speed < 5.5:
                         # Stronger launch off the line / out of slow corners.
                         t = racer.speed / 5.5
-                        accel = _ACCEL + (_LAUNCH_ACCEL - _ACCEL) * (1.0 - t)
+                        accel = max(
+                            accel,
+                            (_ACCEL + (_LAUNCH_ACCEL - _ACCEL) * (1.0 - t))
+                            * (0.9 + 0.2 * racer.skill),
+                        )
                     gap_up = racer.speed_cmd - racer.speed
-                    if gap_up < 2.5:
+                    if gap_up < 2.5 and not passing:
                         accel *= max(0.4, gap_up / 2.5)
                     racer.speed = min(racer.speed_cmd, racer.speed + accel * dt)
                     racer.braking = False
                 elif racer.speed > racer.speed_cmd:
                     gap = racer.speed - racer.speed_cmd
-                    if gap < 1.5:
+                    # Hard stop when traffic / corners demand a real lift.
+                    yielding = follow < cruise * 0.85 or corner < cruise * 0.8
+                    if gap < 1.2 and not yielding:
                         brake = _COAST_BRAKE
-                    elif gap < 4.0:
+                    elif gap < 3.5 and not yielding:
                         brake = _COAST_BRAKE + (_BRAKE - _COAST_BRAKE) * (
-                            (gap - 1.5) / 2.5
+                            (gap - 1.2) / 2.3
                         )
+                    elif yielding or gap >= 5.0:
+                        brake = _HARD_BRAKE
                     else:
                         brake = _BRAKE
-                    # Skilled drivers trail-brake a bit deeper into bends.
-                    brake *= 0.9 + 0.2 * racer.skill
+                    # Skilled drivers trail-brake deeper; cautious ones scrub earlier.
+                    brake *= 0.82 + 0.36 * racer.skill
                     racer.speed = max(racer.speed_cmd, racer.speed - brake * dt)
                     racer.braking = racer.speed < prev - 0.05
                 else:
@@ -798,19 +987,119 @@ class RaceManager:
         if not freeze_all:
             self._soft_separate_racers()
 
-    def _apply_rubber_band(self, racer: _Racer, player_dist: float) -> None:
-        racer_dist = racer.lap * self._loop_length + racer.progress_s
-        gap = player_dist - racer_dist  # positive → player ahead
-        # Smooth continuous rubber band instead of a hard step.
-        if gap >= _RUBBER_SOFT:
-            t = min(1.0, (gap - _RUBBER_SOFT) / (_RUBBER_GAP - _RUBBER_SOFT))
-            mult = 1.0 + (_RUBBER_CATCHUP - 1.0) * (t * t)
-        elif gap <= -_RUBBER_SOFT:
-            t = min(1.0, (-gap - _RUBBER_SOFT) / (_RUBBER_GAP - _RUBBER_SOFT))
-            mult = 1.0 + (_RUBBER_EASE - 1.0) * (t * t)
-        else:
-            mult = 1.0
+    def _race_distance(self, lap: int, s: float) -> float:
+        return lap * self._loop_length + s
+
+    def _rival_gaps(
+        self, racer: _Racer, index: int, player_dist: float
+    ) -> tuple[float | None, float | None]:
+        """Nearest race-distance gaps to anyone ahead / behind (player or AI)."""
+        racer_dist = self._race_distance(racer.lap, racer.progress_s)
+        ahead: float | None = None
+        behind: float | None = None
+
+        def _consider(other_dist: float) -> None:
+            nonlocal ahead, behind
+            gap = other_dist - racer_dist
+            if gap > 0.4:
+                ahead = gap if ahead is None else min(ahead, gap)
+            elif gap < -0.4:
+                behind = -gap if behind is None else min(behind, -gap)
+
+        _consider(player_dist)
+        for i, other in enumerate(self.racers):
+            if i == index or other.node.isHidden():
+                continue
+            _consider(self._race_distance(other.lap, other.progress_s))
+        return ahead, behind
+
+    def _apply_pack_intent(
+        self, racer: _Racer, index: int, player_dist: float
+    ) -> None:
+        """Cruise + catchup/lead intent from player balance AND AI-vs-AI place fights."""
+        racer_dist = self._race_distance(racer.lap, racer.progress_s)
+        player_gap = player_dist - racer_dist  # positive → player ahead
+        rival_ahead, rival_behind = self._rival_gaps(racer, index, player_dist)
+
+        # Mild player rubber for overall race pacing.
+        player_catchup = 0.0
+        player_ease = 0.0
+        mult = 1.0
+        if player_gap >= _RUBBER_SOFT:
+            t = min(1.0, (player_gap - _RUBBER_SOFT) / (_RUBBER_GAP - _RUBBER_SOFT))
+            player_catchup = t * t
+            mult = 1.0 + (_RUBBER_CATCHUP - 1.0) * 0.45 * player_catchup
+        elif player_gap <= -_RUBBER_SOFT:
+            t = min(
+                1.0, (-player_gap - _RUBBER_SOFT) / (_RUBBER_GAP - _RUBBER_SOFT)
+            )
+            player_ease = t * t
+            mult = 1.0 + (_RUBBER_EASE - 1.0) * 0.35 * player_ease
+
+        # Fight the nearest car ahead for place — player or NPC.
+        rival_push = 0.0
+        if rival_ahead is not None and rival_ahead < 30.0:
+            u = 1.0 - min(1.0, rival_ahead / 30.0)
+            rival_push = u * u
+            # Small pace edge so AI-vs-AI passes can actually complete.
+            mult *= 1.0 + 0.055 * rival_push * (0.75 + 0.4 * racer.aggression)
+
+        racer.catchup = max(player_catchup, rival_push)
+
+        # Don't "gift" the lead when still battling the pack.
+        if player_ease > 0.0:
+            if rival_ahead is not None and rival_ahead < 24.0:
+                player_ease *= 0.2
+            if rival_behind is not None and rival_behind < 16.0:
+                player_ease *= 0.35
+        racer.lead_ease = player_ease
         racer.cruise_speed = racer.base_cruise * racer.personality * mult
+
+    def _late_race_heat(self, racer: _Racer) -> float:
+        """1.0 early race → hotter when place is contested with anyone."""
+        heat = 1.0
+        if racer.lap >= _TOTAL_LAPS - 1:
+            heat += 0.28
+        elif racer.lap >= _TOTAL_LAPS - 2:
+            heat += 0.12
+        racer_dist = self._race_distance(racer.lap, racer.progress_s)
+        player_dist = self._race_distance(self._player_lap, self._player_s)
+        # Contested with player or any nearby AI.
+        if abs(player_dist - racer_dist) < 18.0:
+            heat += 0.12
+        for other in self.racers:
+            if other is racer or other.node.isHidden():
+                continue
+            if abs(self._race_distance(other.lap, other.progress_s) - racer_dist) < 16.0:
+                heat += 0.10
+                break
+        if racer.style == _STYLE_ATTACKER:
+            heat += 0.06
+        if racer.catchup > 0.35:
+            heat += 0.08
+        return min(1.55, heat)
+
+    def _style_pass_scale(self, racer: _Racer) -> tuple[float, float]:
+        """Return (ready_scale, hold_scale) for pass timing by archetype."""
+        if racer.style == _STYLE_ATTACKER:
+            return 0.72, 1.2
+        if racer.style == _STYLE_BLOCKER:
+            return 1.45, 0.75
+        return 1.0, 1.0  # smooth
+
+    def _remember_failed_pass(self, racer: _Racer, side: float) -> None:
+        racer.pass_cooldown_t = max(racer.pass_cooldown_t, _PASS_COOLDOWN)
+        racer.pass_cooldown_side = side
+        # Queue the opposite side as a switchback setup for the next straight.
+        opposite = _LINE_LANE if side > 0.0 else _PASS_LANE
+        racer.switchback_lane = opposite
+        racer.switchback_t = max(racer.switchback_t, _SWITCHBACK_HOLD)
+
+    def _side_on_cooldown(self, racer: _Racer, side: float) -> bool:
+        return (
+            racer.pass_cooldown_t > 0.0
+            and abs(side - racer.pass_cooldown_side) < 0.4
+        )
 
     def _update_lane_choice(
         self,
@@ -823,87 +1112,327 @@ class RaceManager:
         dt: float,
     ) -> None:
         line = self._racing_line_lane(racer)
+        corner = self._corner_sharpness(racer)
+        near_corner = self._corner_sharpness_window(racer, 0.0, 12.0)
+        heat = self._late_race_heat(racer)
+        ready_scale, hold_scale = self._style_pass_scale(racer)
+        # Catch-up intent: hungrier passes instead of only a speed cheat.
+        ready_scale /= 1.0 + 0.55 * racer.catchup
+        hold_scale *= 1.0 + 0.35 * racer.catchup
         blocker = self._nearest_blocker(
             racer, poses, index, player_x, player_y, player_speed
         )
+
+        # After a bump: hold a clear recovery lane, don't re-dive the pack.
+        if racer.recover_t > 0.0:
+            clear_out = self._lane_clear(
+                racer, _PASS_LANE, poses, index, player_x, player_y
+            )
+            clear_in = self._lane_clear(
+                racer, _LINE_LANE, poses, index, player_x, player_y
+            )
+            if clear_out and not clear_in:
+                racer.lane_target = _PASS_LANE
+            elif clear_in and not clear_out:
+                racer.lane_target = _LINE_LANE
+            elif clear_out or clear_in:
+                racer.lane_target = (
+                    _PASS_LANE
+                    if abs(racer.lane - _PASS_LANE) < abs(racer.lane - _LINE_LANE)
+                    else _LINE_LANE
+                )
+            else:
+                racer.lane_target = line
+            racer.pass_timer = 0.0
+            lane_blend = 1.0 - math.exp(-_LANE_BLEND_HZ * 1.4 * dt)
+            racer.lane += (racer.lane_target - racer.lane) * lane_blend
+            return
+
+        committed_pass = False
         if blocker is not None:
             ahead, ospeed, olane = blocker
             closing = racer.speed - ospeed
+            # Place fight: attack even when speed-matched (AI-vs-AI battles).
+            place_fight = racer.catchup > 0.18 or heat > 1.2
             trapped = ahead < _OVERTAKE_RANGE and (
-                closing > 0.4
-                or ospeed < racer.cruise_speed * 0.92
+                closing > 0.15
+                or place_fight
+                or ospeed < racer.cruise_speed * 0.95
                 or ospeed < 6.0
             )
             if trapped:
-                racer.blocked_t += dt
+                racer.blocked_t += dt * (1.0 + 0.5 * racer.catchup + (0.35 if place_fight else 0.0))
             else:
                 racer.blocked_t = max(0.0, racer.blocked_t - dt * 0.5)
 
-            # Jump on a pass quickly when the car ahead is crawling.
             slow_leader = ospeed < 5.0
-            ready_t = (0.12 if slow_leader else 0.35 + 0.55 * racer.patience) * (
-                1.15 - 0.4 * racer.aggression
+            # Blockers attack slow cars or when a place is on the line.
+            blocker_ok = (
+                racer.style != _STYLE_BLOCKER
+                or slow_leader
+                or racer.catchup > 0.35
+                or place_fight
             )
-            ready = racer.blocked_t > ready_t
-            # Prefer outside pass; fall back to deeper inside if already outside.
-            if ready and racer.pass_timer <= 0.0 and ahead > 1.6:
+            ready_t = (
+                0.06 if slow_leader else 0.20 + 0.42 * racer.patience
+            ) * (1.15 - 0.4 * racer.aggression) * (1.2 - 0.35 * racer.skill) * ready_scale / heat
+            if place_fight:
+                ready_t *= 0.78
+            ready = racer.blocked_t > ready_t and blocker_ok
+            # Smooth drivers want a cleaner window unless it's a close place scrap.
+            if racer.style == _STYLE_SMOOTH and not slow_leader and not place_fight:
+                ready = ready and ahead > 2.2
+            pass_safe = near_corner < _PASS_CORNER_ABORT or slow_leader
+            if (
+                ready
+                and racer.pass_timer <= 0.0
+                and ahead > 1.15
+                and pass_safe
+            ):
                 clear_out = self._lane_clear(
                     racer, _PASS_LANE, poses, index, player_x, player_y
                 )
                 clear_in = self._lane_clear(
                     racer, _LINE_LANE, poses, index, player_x, player_y
                 )
-                if clear_out and abs(olane - _PASS_LANE) > 0.35:
-                    racer.pass_timer = 2.2 + 0.8 * racer.aggression
-                    racer.lane_target = _PASS_LANE
-                elif clear_in and olane > -0.6:
-                    racer.pass_timer = 1.8 + 0.5 * racer.aggression
-                    racer.lane_target = _LINE_LANE
+                clear_out = clear_out and self._pass_lane_open(
+                    racer, _PASS_LANE, poses, index, player_x, player_y, ahead
+                )
+                clear_in = clear_in and self._pass_lane_open(
+                    racer, _LINE_LANE, poses, index, player_x, player_y, ahead
+                )
+                covered_out = self._opponent_covers_lane(
+                    racer, _PASS_LANE, olane, poses, index, player_x, player_y
+                )
+                covered_in = self._opponent_covers_lane(
+                    racer, _LINE_LANE, olane, poses, index, player_x, player_y
+                )
+                if covered_out:
+                    clear_out = False
+                if covered_in:
+                    clear_in = False
+                if self._side_on_cooldown(racer, _PASS_LANE):
+                    clear_out = False
+                if self._side_on_cooldown(racer, _LINE_LANE):
+                    clear_in = False
+
+                # Prefer an armed switchback side when the straight opens.
+                prefer = None
+                if racer.switchback_t > 0.0 and near_corner < 0.3:
+                    prefer = racer.switchback_lane
+
+                pass_hold = (3.2 + 1.2 * racer.aggression) * (
+                    0.85 + 0.2 * racer.skill
+                ) * heat * hold_scale
+
+                def _commit(side: float, hold: float) -> None:
+                    nonlocal committed_pass
+                    racer.pass_timer = hold
+                    racer.lane_target = side
+                    racer.switchback_t = 0.0
+                    # Remember who we're passing so we keep the burst until clear ahead.
+                    racer.pass_target_dist = (
+                        self._race_distance(racer.lap, racer.progress_s) + ahead
+                    )
+                    committed_pass = True
+
+                if prefer is not None:
+                    if prefer > 0.0 and clear_out and abs(olane - _PASS_LANE) > 0.25:
+                        _commit(_PASS_LANE, pass_hold)
+                    elif prefer <= 0.0 and clear_in and abs(olane - _LINE_LANE) > 0.25:
+                        _commit(_LINE_LANE, pass_hold * 0.85)
+
+                if not committed_pass:
+                    # Prefer outside; allow inside whenever that lane isn't theirs.
+                    if clear_out and abs(olane - _PASS_LANE) > 0.25:
+                        _commit(_PASS_LANE, pass_hold)
+                    elif clear_in and abs(olane - _LINE_LANE) > 0.25 and near_corner < 0.75:
+                        _commit(_LINE_LANE, pass_hold * 0.85)
+                    elif (
+                        racer.pass_cooldown_t <= 0.0
+                        and (covered_out or covered_in or not (clear_out or clear_in))
+                    ):
+                        # Can't go now — set up the opposite for the next straight.
+                        if covered_out or not clear_out:
+                            self._remember_failed_pass(racer, _PASS_LANE)
+                        elif covered_in or not clear_in:
+                            self._remember_failed_pass(racer, _LINE_LANE)
         else:
             racer.blocked_t = max(0.0, racer.blocked_t - dt)
 
         if racer.pass_timer > 0.0:
+            side = racer.lane_target
             racer.pass_timer = max(0.0, racer.pass_timer - dt)
-            # End the pass early once the road ahead is open.
-            if blocker is None or blocker[0] > 8.0:
-                racer.pass_timer = min(racer.pass_timer, 0.35)
+            my_dist = self._race_distance(racer.lap, racer.progress_s)
+            passed = (
+                racer.pass_target_dist >= 0.0
+                and my_dist > racer.pass_target_dist + 2.5
+            )
+            # Abort a mid-corner dive; remember the side so we don't spam it.
+            if near_corner > _PASS_CORNER_ABORT + 0.2 and corner > 0.55 and not passed:
+                self._remember_failed_pass(racer, side)
+                racer.pass_timer = 0.0
+                racer.pass_target_dist = -1.0
+                racer.lane_target = line
+            elif passed:
+                # Cut back to the racing line once we're clearly ahead.
+                racer.pass_timer = min(racer.pass_timer, 0.4)
+                racer.lane_target = line
+                if racer.pass_timer <= 0.0:
+                    racer.pass_target_dist = -1.0
+            else:
+                # Stay committed in the pass lane until we clear the target car.
+                racer.lane_target = side
         else:
-            # Mild defensive weave when the player is drafting closely behind.
+            racer.pass_target_dist = -1.0
             racer.lane_target = line
-            px = racer.node.getX()
-            py = racer.node.getY()
-            hx, hy = racer.fwd_x, racer.fwd_y
-            bx = player_x - px
-            by = player_y - py
-            behind = -(bx * hx + by * hy)
-            lateral = -bx * hy + by * hx
+            # Switchback staging: drift toward the planned side on a straight.
             if (
-                1.5 < behind < 7.0
-                and abs(lateral) < 1.6
-                and player_speed > racer.speed - 1.0
-                and racer.aggression > 0.55
+                racer.switchback_t > 0.0
+                and near_corner < 0.28
+                and racer.style != _STYLE_BLOCKER
             ):
-                # Move slightly toward the player's side to cover the pass.
-                cover = math.copysign(0.28, lateral if abs(lateral) > 0.15 else 1.0)
+                stage = racer.switchback_lane
+                racer.lane_target = line + (stage - line) * 0.55
+            self._apply_situational_defense(
+                racer, line, near_corner, poses, index, player_x, player_y, player_speed
+            )
+
+        blend_hz = _PASS_LANE_BLEND_HZ if racer.pass_timer > 0.0 else _LANE_BLEND_HZ
+        lane_blend = 1.0 - math.exp(-blend_hz * dt)
+        racer.lane += (racer.lane_target - racer.lane) * lane_blend
+
+    def _apply_situational_defense(
+        self,
+        racer: _Racer,
+        line: float,
+        near_corner: float,
+        poses: list[tuple[float, float, float, float, float]],
+        index: int,
+        player_x: float,
+        player_y: float,
+        player_speed: float,
+    ) -> None:
+        """Cover when closed on from behind (player or AI); ease into slow corners."""
+        # Attackers skip defense only while hunting a car ahead.
+        if racer.style == _STYLE_ATTACKER and racer.catchup > 0.4:
+            return
+
+        px = racer.node.getX()
+        py = racer.node.getY()
+        hx, hy = racer.fwd_x, racer.fwd_y
+
+        threat_lat = 0.0
+        threat_behind = 0.0
+        threat_closing = 0.0
+        found = False
+        candidates: list[tuple[float, float, float]] = [
+            (player_x, player_y, player_speed)
+        ]
+        for j, (ox, oy, _oh, ospeed, _olane) in enumerate(poses):
+            if j == index:
+                continue
+            candidates.append((ox, oy, ospeed))
+        for ox, oy, ospeed in candidates:
+            dx = ox - px
+            dy = oy - py
+            behind = -(dx * hx + dy * hy)
+            lateral = -dx * hy + dy * hx
+            if not (1.2 < behind < 8.5) or abs(lateral) > 1.85:
+                continue
+            closing = ospeed - racer.speed
+            if closing < -0.5:
+                continue
+            if not found or behind < threat_behind:
+                found = True
+                threat_behind = behind
+                threat_lat = lateral
+                threat_closing = closing
+
+        if not found:
+            return
+
+        # Into a slow corner: hold the line (blockers hug defense lane lightly).
+        if near_corner > 0.4:
+            if racer.style == _STYLE_BLOCKER and abs(threat_lat) > 0.1:
+                cover = math.copysign(0.12, threat_lat)
                 racer.lane_target = max(
                     _LINE_LANE, min(_PASS_LANE, line + cover)
                 )
+            else:
+                racer.lane_target = line
+            return
 
-        lane_blend = 1.0 - math.exp(-_LANE_BLEND_HZ * dt)
-        racer.lane += (racer.lane_target - racer.lane) * lane_blend
+        # Defend place against player or AI closers.
+        defend = (
+            racer.style == _STYLE_BLOCKER
+            or threat_closing > 0.25
+            or threat_behind < 5.5
+            or racer.lead_ease > 0.15
+        )
+        if defend:
+            base = 0.18 + 0.22 * racer.aggression
+            if racer.style == _STYLE_BLOCKER:
+                base += 0.14
+            elif racer.style == _STYLE_SMOOTH:
+                base *= 0.7
+            cover = math.copysign(
+                base,
+                threat_lat if abs(threat_lat) > 0.12 else 1.0,
+            )
+            cover *= self._late_race_heat(racer)
+            # Hold position when easing a player lead or under pack pressure.
+            cover *= 1.0 + 0.35 * racer.lead_ease
+            racer.lane_target = max(
+                _LINE_LANE, min(_PASS_LANE, line + cover)
+            )
 
     def _racing_line_lane(self, racer: _Racer) -> float:
-        """Bias inside through bends, unwind on straights."""
-        sharpness = self._corner_sharpness(racer)
-        # sharpness 0 = straight, 1 = tight.
-        return _STRAIGHT_LANE + (_LINE_LANE - _STRAIGHT_LANE) * sharpness
+        """Curvature-phased line: outside on entry, apex inside, unwind on exit."""
+        entry = self._corner_sharpness_window(racer, 12.0, 28.0)
+        near = self._corner_sharpness_window(racer, 0.0, 12.0)
+        # Skill: deeper apex, earlier/ cleaner setup.
+        apex_lane = _LINE_LANE - 0.12 * (racer.skill - 1.0)
+        apex_lane = max(_LINE_LANE - 0.15, min(_LINE_LANE + 0.05, apex_lane))
+        setup_out = _STRAIGHT_LANE + (0.28 + 0.18 * racer.skill) * (
+            _PASS_LANE - _STRAIGHT_LANE
+        )
+        # Smooth drivers commit harder to the line; leaders ease take a safer middle.
+        if racer.style == _STYLE_SMOOTH:
+            apex_lane = _LINE_LANE + (apex_lane - _LINE_LANE) * 1.15
+            apex_lane = max(_LINE_LANE - 0.18, apex_lane)
+        if racer.lead_ease > 0.05:
+            safe = _DRIVE_LANE
+            apex_lane = apex_lane + (safe - apex_lane) * (0.55 * racer.lead_ease)
+            setup_out = setup_out + (safe - setup_out) * (0.4 * racer.lead_ease)
+        # Catch-up: bias setup toward a pass lane rather than the perfect apex.
+        if racer.catchup > 0.2 and racer.style != _STYLE_SMOOTH:
+            setup_out = setup_out + (_PASS_LANE - setup_out) * (0.35 * racer.catchup)
+
+        if entry > 0.3 and near < 0.22:
+            t = min(1.0, (entry - 0.3) / 0.5)
+            return _STRAIGHT_LANE + (setup_out - _STRAIGHT_LANE) * t
+        if near > 0.12:
+            t = min(1.0, near)
+            return _STRAIGHT_LANE + (apex_lane - _STRAIGHT_LANE) * t
+        return _STRAIGHT_LANE
 
     def _corner_sharpness(self, racer: _Racer) -> float:
+        return self._corner_sharpness_window(racer, 0.0, _CORNER_LOOK)
+
+    def _corner_sharpness_window(
+        self, racer: _Racer, start: float, end: float
+    ) -> float:
+        # Compare current tangent to samples in [start, end] for bend severity.
         d0 = self._path_dir_at(racer, 0.0)
         if d0 is None:
             return 0.0
         worst = 1.0
-        for ahead in (4.0, 8.0, 14.0, 22.0, _CORNER_LOOK):
+        steps = max(1, int((end - start) / 4.0))
+        for i in range(steps + 1):
+            ahead = start + (end - start) * (i / max(1, steps))
+            if ahead < 0.5:
+                continue
             d1 = self._path_dir_at(racer, ahead)
             if d1 is None:
                 break
@@ -931,7 +1460,9 @@ class RaceManager:
         hx, hy = racer.fwd_x, racer.fwd_y
         best: tuple[float, float, float] | None = None
         others: list[tuple[float, float, float, float, float]] = list(poses)
-        others.append((player_x, player_y, 0.0, player_speed, _DRIVE_LANE))
+        others.append(
+            (player_x, player_y, 0.0, player_speed, self._player_lane)
+        )
         for j, (ox, oy, _oh, ospeed, olane) in enumerate(others):
             if j == index:
                 continue
@@ -959,21 +1490,138 @@ class RaceManager:
         player_x: float,
         player_y: float,
     ) -> bool:
+        """True if the target lane is free of cars already in/near that lane.
+
+        The car we're trying to pass (different lane ahead) must not count as
+        blocking — lane separation is smaller than 2× collide radius.
+        """
         px = racer.node.getX()
         py = racer.node.getY()
         hx, hy = racer.fwd_x, racer.fwd_y
         left_nx, left_ny = -hy, hx
         lane_delta = lane - racer.lane
-        others = [(p[0], p[1]) for i, p in enumerate(poses) if i != index]
-        others.append((player_x, player_y))
-        min_d = _COLLIDE_RADIUS * 2.25
-        for dist in (2.0, 5.0, 8.5):
+        others: list[tuple[float, float, float]] = [
+            (p[0], p[1], p[4]) for i, p in enumerate(poses) if i != index
+        ]
+        others.append((player_x, player_y, self._player_lane))
+        min_d = _COLLIDE_RADIUS * 2.05
+        for dist in (2.0, 5.0, 8.5, 12.0):
             cx = px + hx * dist + left_nx * lane_delta
             cy = py + hy * dist + left_ny * lane_delta
-            for ox, oy in others:
+            for ox, oy, olane in others:
+                # Different lane = not blocking this pass side (geometry is why we pass).
+                if abs(olane - lane) > _PASS_CLEAR_LAT:
+                    continue
                 if math.hypot(ox - cx, oy - cy) < min_d:
                     return False
         return True
+
+    def _pass_lane_open(
+        self,
+        racer: _Racer,
+        lane: float,
+        poses: list[tuple[float, float, float, float, float]],
+        index: int,
+        player_x: float,
+        player_y: float,
+        blocker_ahead: float,
+    ) -> bool:
+        """True if no third car already sits in the pass lane near the blocker."""
+        px = racer.node.getX()
+        py = racer.node.getY()
+        hx, hy = racer.fwd_x, racer.fwd_y
+        left_nx, left_ny = -hy, hx
+        others: list[tuple[float, float, float]] = [
+            (p[0], p[1], p[4]) for i, p in enumerate(poses) if i != index
+        ]
+        others.append((player_x, player_y, self._player_lane))
+        # Probe beyond the blocker; ignore cars in other lanes (including the target).
+        for dist in (blocker_ahead + 1.5, blocker_ahead + 4.5, blocker_ahead + 8.0):
+            cx = px + hx * dist + left_nx * (lane - racer.lane)
+            cy = py + hy * dist + left_ny * (lane - racer.lane)
+            for ox, oy, olane in others:
+                if abs(olane - lane) > _PASS_CLEAR_LAT:
+                    continue
+                if math.hypot(ox - cx, oy - cy) < _COLLIDE_RADIUS * 2.05:
+                    return False
+        return True
+
+    def _opponent_covers_lane(
+        self,
+        racer: _Racer,
+        lane: float,
+        opponent_lane: float,
+        poses: list[tuple[float, float, float, float, float]],
+        index: int,
+        player_x: float,
+        player_y: float,
+    ) -> bool:
+        """True only when the car ahead is already occupying the pass side."""
+        # Must be clearly in that lane — slight weave toward it is not a cover.
+        if abs(opponent_lane - lane) < 0.28:
+            return True
+        px = racer.node.getX()
+        py = racer.node.getY()
+        hx, hy = racer.fwd_x, racer.fwd_y
+        # Player already occupying that pass lane ahead — don't dive in.
+        dx = player_x - px
+        dy = player_y - py
+        ahead = dx * hx + dy * hy
+        lateral = abs(-dx * hy + dy * hx)
+        if 2.0 < ahead < 12.0 and abs(self._player_lane - lane) < 0.3:
+            if lateral < 1.6:
+                return True
+        # Another AI already mid-pass into that lane ahead of us.
+        for j, (ox, oy, _oh, _ospeed, olane) in enumerate(poses):
+            if j == index:
+                continue
+            if abs(olane - lane) > 0.3:
+                continue
+            adx = ox - px
+            ady = oy - py
+            a_ahead = adx * hx + ady * hy
+            if 1.5 < a_ahead < 10.0:
+                return True
+        return False
+
+    def _slipstream_mult(
+        self,
+        racer: _Racer,
+        poses: list[tuple[float, float, float, float, float]],
+        index: int,
+        player_x: float,
+        player_y: float,
+        player_speed: float,
+    ) -> float:
+        """Draft boost when tucked behind a car in a similar lane."""
+        px = racer.node.getX()
+        py = racer.node.getY()
+        hx, hy = racer.fwd_x, racer.fwd_y
+        best = None
+        others: list[tuple[float, float, float, float]] = [
+            (p[0], p[1], p[3], p[4]) for i, p in enumerate(poses) if i != index
+        ]
+        others.append((player_x, player_y, player_speed, self._player_lane))
+        for ox, oy, ospeed, olane in others:
+            if abs(olane - racer.lane) > 0.7:
+                continue
+            dx = ox - px
+            dy = oy - py
+            ahead = dx * hx + dy * hy
+            lateral = abs(-dx * hy + dy * hx)
+            if ahead < 1.4 or ahead > _SLIPSTREAM_RANGE or lateral > 1.35:
+                continue
+            if best is None or ahead < best:
+                best = ahead
+        if best is None:
+            return 1.0
+        # Stronger draft when closer; skilled drivers use it better.
+        t = 1.0 - (best - 1.4) / (_SLIPSTREAM_RANGE - 1.4)
+        t = max(0.0, min(1.0, t))
+        boost = 1.0 + (_SLIPSTREAM_BOOST - 1.0) * (t * t) * (
+            0.85 + 0.25 * racer.skill
+        )
+        return boost
 
     def _soft_separate_racers(self) -> None:
         """Keep AI cars from occupying the same space after path integration."""
@@ -995,7 +1643,9 @@ class RaceManager:
                 if d2 >= min_dist * min_dist or d2 < 1e-8:
                     continue
                 d = math.sqrt(d2)
-                push = (min_dist - d) * 0.5
+                # Active overtakes: shove apart laterally but never abort the pass.
+                passing = a.pass_timer > 0.0 or b.pass_timer > 0.0
+                push = (min_dist - d) * (0.7 if passing else 0.55)
                 ux, uy = dx / d, dy / d
                 ax2 = ax + ux * push
                 ay2 = ay + uy * push
@@ -1005,15 +1655,31 @@ class RaceManager:
                 bx2, by2, _ = self._barriers.resolve_circle(bx2, by2, _COLLIDE_RADIUS)
                 a.node.setPos(ax2, ay2, self._surface_z)
                 b.node.setPos(bx2, by2, self._surface_z)
-                # Nudge the trailing car slower so packs don't keep interlocking.
+                if passing:
+                    # Help the passer keep speed; only trim the car being passed.
+                    if a.pass_timer > 0.0 and b.pass_timer <= 0.0:
+                        b.speed = min(b.speed, max(b.speed * 0.94, a.speed * 0.9))
+                        b.speed_cmd = min(b.speed_cmd, b.speed)
+                    elif b.pass_timer > 0.0 and a.pass_timer <= 0.0:
+                        a.speed = min(a.speed, max(a.speed * 0.94, b.speed * 0.9))
+                        a.speed_cmd = min(a.speed_cmd, a.speed)
+                    ax, ay = ax2, ay2
+                    continue
+                # Harder trailing bias + stun so packs break apart instead of locking.
                 a_ahead = a.progress_s + a.lap * self._loop_length
                 b_ahead = b.progress_s + b.lap * self._loop_length
                 if a_ahead >= b_ahead:
-                    b.speed = min(b.speed, a.speed * 0.92)
+                    b.speed = min(b.speed, a.speed * 0.82)
                     b.speed_cmd = min(b.speed_cmd, b.speed)
+                    b.contact_stun = max(b.contact_stun, _CONTACT_STUN * 0.7)
+                    b.recover_t = max(b.recover_t, _RECOVER_HOLD * 0.65)
+                    b.pass_timer = 0.0
                 else:
-                    a.speed = min(a.speed, b.speed * 0.92)
+                    a.speed = min(a.speed, b.speed * 0.82)
                     a.speed_cmd = min(a.speed_cmd, a.speed)
+                    a.contact_stun = max(a.contact_stun, _CONTACT_STUN * 0.7)
+                    a.recover_t = max(a.recover_t, _RECOVER_HOLD * 0.65)
+                    a.pass_timer = 0.0
                 ax, ay = ax2, ay2
 
     def _update_racer_lap(self, racer: _Racer) -> None:
@@ -1164,9 +1830,15 @@ class RaceManager:
             t = t * t * (3.0 - 2.0 * t)
             apex = _CORNER_SPEED_MIN + (racer.cruise_speed - _CORNER_SPEED_MIN) * t
 
-        # Skilled drivers carry more speed; cautious ones lift earlier.
-        apex *= 0.88 + 0.22 * racer.skill
-        apex = max(_CORNER_SPEED_MIN * 0.85, min(racer.cruise_speed, apex))
+        # Skilled drivers carry more apex speed; cautious ones scrub harder.
+        apex *= 0.78 + 0.36 * racer.skill
+        if racer.style == _STYLE_SMOOTH:
+            apex *= 1.04
+        elif racer.style == _STYLE_BLOCKER:
+            apex *= 0.96
+        # Lead-ease: safer mid-corner speed instead of a mysterious cruise drop.
+        apex *= 1.0 - 0.12 * racer.lead_ease
+        apex = max(_CORNER_SPEED_MIN * 0.8, min(racer.cruise_speed, apex))
 
         if racer.speed <= apex + 0.4:
             return max(apex, racer.speed * 0.98)
@@ -1175,8 +1847,12 @@ class RaceManager:
         v2 = racer.speed * racer.speed
         a2 = apex * apex
         need = max(0.0, (v2 - a2) / (2.0 * _BRAKE_DECEL))
-        # Aggression shortens the brake point a little (late braking).
-        need *= 1.12 - 0.25 * racer.aggression
+        # Aggression + skill shorten the brake point (later braking).
+        need *= (1.18 - 0.28 * racer.aggression) * (1.12 - 0.22 * racer.skill)
+        # Leaders ease by braking earlier; catch-up cars brake a touch later.
+        need *= 1.0 + 0.22 * racer.lead_ease - 0.12 * racer.catchup
+        if racer.style == _STYLE_SMOOTH:
+            need *= 0.94
         if worst_ahead > need + 4.0:
             # Still far — only a gentle lift.
             return min(racer.cruise_speed, apex + (racer.speed - apex) * 0.85)
@@ -1203,27 +1879,48 @@ class RaceManager:
             return racer.cruise_speed
         ahead, ospeed, olane = blocker
         lane_delta = abs(olane - racer.lane)
-        # Committed pass / already beside them: don't sit on their bumper speed.
-        if racer.pass_timer > 0.0 and lane_delta > 0.35:
-            return racer.cruise_speed
+        overtake_top = racer.cruise_speed * _OVERTAKE_SPEED_MULT
+        # Committed pass: pull past immediately once we've left their lane.
+        if racer.pass_timer > 0.0 and lane_delta > 0.2:
+            return max(overtake_top, ospeed + 3.5)
+        if racer.pass_timer > 0.0:
+            # Still transitioning — don't mirror bumper speed or the burst never starts.
+            return max(racer.cruise_speed * 1.08, ospeed + 1.5)
         if lane_delta > 0.75:
             return racer.cruise_speed
 
-        min_gap = _FOLLOW_MIN_GAP * (1.15 - 0.35 * racer.aggression)
-        time_gap = _FOLLOW_TIME_GAP * (1.2 - 0.4 * racer.aggression)
+        heat = self._late_race_heat(racer)
+        min_gap = _FOLLOW_MIN_GAP * (1.15 - 0.35 * racer.aggression) / heat
+        time_gap = _FOLLOW_TIME_GAP * (1.2 - 0.4 * racer.aggression) * (
+            1.1 - 0.2 * racer.skill
+        ) / heat
+        if racer.style == _STYLE_ATTACKER:
+            min_gap *= 0.88
+            time_gap *= 0.88
+        elif racer.style == _STYLE_SMOOTH:
+            min_gap *= 1.08
+            time_gap *= 1.05
+        # Catch-up: tuck in for draft instead of only inflating cruise.
+        min_gap *= 1.0 - 0.18 * racer.catchup
+        time_gap *= 1.0 - 0.15 * racer.catchup
         desired = min_gap + max(racer.speed, 1.0) * time_gap
         gap = ahead - (_COLLIDE_RADIUS * 2.0)
         if gap <= 0.25:
-            # Still allow a crawl so we can steer out for a pass.
-            return 1.8 if racer.pass_timer > 0.0 or racer.blocked_t > 0.4 else 0.0
+            # Hard crawl / stop so packs actually decelerate instead of shoving.
+            if racer.pass_timer > 0.0 or racer.blocked_t > 0.4:
+                return 1.5
+            return 0.0
         if gap >= desired + 3.0:
             return racer.cruise_speed
 
-        # Match leader speed with a closing/opening term.
+        # Match leader speed with a closing/opening term; cut harder when too close.
         closing = racer.speed - ospeed
         cap = ospeed + (gap - desired) * 1.6 - max(0.0, closing) * 0.7
         if gap < desired:
-            cap = min(cap, ospeed * 0.98 + (gap / desired) * 2.0)
+            # Decelerate below the car ahead when the gap is tight.
+            cap = min(cap, ospeed * 0.92 + (gap / desired) * 1.6)
+        if gap < desired * 0.55:
+            cap = min(cap, ospeed * 0.82)
 
         # Creep up on a near-stopped car instead of freezing the whole pack.
         if ospeed < 4.0 and gap > 1.2:
