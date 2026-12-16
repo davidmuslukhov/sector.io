@@ -31,6 +31,7 @@ from city.airport import (
 )
 from city.car import CAR_MESH_SCALE, make_player_car
 from city.collision import CollisionWorld
+from city.customization import GarageShowroom, load_car_look
 from city.downtown import build_downtown
 from city.enforcement import EnforcementManager, PlayerDriveState
 from city.fare import (
@@ -242,8 +243,16 @@ _CHASE_PARA_DIST_MAX = 28.0
 
 # Bird's-eye map view.
 _MAP_HEIGHT = 280.0
-_MAP_PAN_SPEED = 70.0
+_MAP_HEIGHT_MIN = 35.0
+_MAP_HEIGHT_MAX = 520.0
+_MAP_ZOOM_IN = 0.88
+_MAP_ZOOM_OUT = 1.0 / 0.88
+_MAP_PAN_SPEED = 85.0
 _MAP_BOUNDS_PAD = 8.0
+# How quickly map pan velocity eases toward the held WASD direction.
+_MAP_PAN_SMOOTH = 14.0
+# Show street trees again once zoomed in close enough to read blocks.
+_MAP_TREES_HEIGHT = 120.0
 
 # Road-graph GPS: snap radius + how far a new fare should be.
 _GPS_ARRIVAL_RADIUS = 3.5
@@ -283,6 +292,7 @@ class CityApp(ShowBase):
         self._in_vehicle = False
         self._driven_parked: ParkedCar | None = None
         self._map_mode = False
+        self._garage_mode = False
         self._keys = {
             "w": False,
             "a": False,
@@ -312,6 +322,9 @@ class CityApp(ShowBase):
         self._freeroam_routing = False
         self._map_x = 0.0
         self._map_y = 0.0
+        self._map_vx = 0.0
+        self._map_vy = 0.0
+        self._map_height = _MAP_HEIGHT
         self._time_of_day = TimeOfDay(hour=10.0)
         self._weather = WeatherCycle()
         self._last_clock_text = ""
@@ -348,6 +361,7 @@ class CityApp(ShowBase):
         self._spawn_pedestrians()
         self._spawn_enforcement()
         self._build_lighting()
+        self._garage = GarageShowroom(self, on_exit=self._exit_garage)
         self._world.setScale(_WORLD_SCALE)
         # Precip lives under ``_world`` so streaks scale with the city.
         self._precip = PrecipitationFX(self._world)
@@ -398,8 +412,8 @@ class CityApp(ShowBase):
         DirectLabel(
             text="Crazy Taxi",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.48),
-            scale=0.14,
+            pos=(0.0, 0.0, 0.52),
+            scale=0.13,
             text_fg=(0.08, 0.08, 0.1, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -408,8 +422,8 @@ class CityApp(ShowBase):
         DirectLabel(
             text=f"Taxi High Score  ${self._taxi_high_score:.0f}",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.28),
-            scale=0.048,
+            pos=(0.0, 0.0, 0.34),
+            scale=0.042,
             text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -418,8 +432,8 @@ class CityApp(ShowBase):
         DirectLabel(
             text=f"Free Roam High Score  ${self._freeroam_high_score:.0f}",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.20),
-            scale=0.048,
+            pos=(0.0, 0.0, 0.27),
+            scale=0.042,
             text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -432,8 +446,8 @@ class CityApp(ShowBase):
         DirectLabel(
             text=f"Race Best Time  {race_time}",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.12),
-            scale=0.048,
+            pos=(0.0, 0.0, 0.20),
+            scale=0.042,
             text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -442,8 +456,8 @@ class CityApp(ShowBase):
         DirectLabel(
             text=f"Race Best Place  {race_place}",
             parent=self._title_root,
-            pos=(0.0, 0.0, 0.04),
-            scale=0.048,
+            pos=(0.0, 0.0, 0.13),
+            scale=0.042,
             text_fg=(0.22, 0.22, 0.26, 1),
             text_align=TextNode.ACenter,
             frameColor=(0, 0, 0, 0),
@@ -452,8 +466,8 @@ class CityApp(ShowBase):
         DirectButton(
             text="Start Driving",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.12),
-            scale=0.065,
+            pos=(0.0, 0.0, -0.02),
+            scale=0.06,
             pad=(0.45, 0.28),
             text_fg=(1.0, 1.0, 1.0, 1),
             text_align=TextNode.ACenter,
@@ -465,8 +479,8 @@ class CityApp(ShowBase):
         DirectButton(
             text="Free Roam",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.26),
-            scale=0.065,
+            pos=(0.0, 0.0, -0.15),
+            scale=0.06,
             pad=(0.45, 0.28),
             text_fg=(1.0, 1.0, 1.0, 1),
             text_align=TextNode.ACenter,
@@ -478,8 +492,8 @@ class CityApp(ShowBase):
         DirectButton(
             text="Racing",
             parent=self._title_root,
-            pos=(0.0, 0.0, -0.40),
-            scale=0.065,
+            pos=(0.0, 0.0, -0.28),
+            scale=0.06,
             pad=(0.45, 0.28),
             text_fg=(1.0, 1.0, 1.0, 1),
             text_align=TextNode.ACenter,
@@ -489,10 +503,23 @@ class CityApp(ShowBase):
             command=self._start_racing,
         )
         DirectButton(
+            text="Garage",
+            parent=self._title_root,
+            pos=(0.0, 0.0, -0.41),
+            scale=0.06,
+            pad=(0.45, 0.28),
+            text_fg=(1.0, 1.0, 1.0, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0.62, 0.22, 0.78, 1),
+            relief=1,
+            borderWidth=(0.03, 0.03),
+            command=self._enter_garage,
+        )
+        DirectButton(
             text="Map View",
             parent=self._title_root,
             pos=(0.0, 0.0, -0.54),
-            scale=0.065,
+            scale=0.06,
             pad=(0.45, 0.28),
             text_fg=(0.12, 0.1, 0.05, 1),
             text_align=TextNode.ACenter,
@@ -536,7 +563,7 @@ class CityApp(ShowBase):
         self._save_score_file(_FREEROAM_HIGHSCORE_PATH, self._freeroam_high_score)
 
     def _start_driving(self) -> None:
-        if self._playing or self._map_mode:
+        if self._playing or self._map_mode or self._garage_mode:
             return
         self._playing = True
         self._free_roam = False
@@ -573,7 +600,7 @@ class CityApp(ShowBase):
             self.taskMgr.add(self._time_task, "time-of-day")
 
     def _start_free_roam(self) -> None:
-        if self._playing or self._map_mode:
+        if self._playing or self._map_mode or self._garage_mode:
             return
         self._playing = True
         self._free_roam = True
@@ -674,7 +701,7 @@ class CityApp(ShowBase):
         self._show_title_screen()
 
     def _start_racing(self) -> None:
-        if self._playing or self._map_mode:
+        if self._playing or self._map_mode or self._garage_mode:
             return
         if not hasattr(self, "_race"):
             return
@@ -782,7 +809,7 @@ class CityApp(ShowBase):
         self._show_title_screen()
 
     def _enter_map_mode(self) -> None:
-        if self._playing or self._map_mode:
+        if self._playing or self._map_mode or self._garage_mode:
             return
         self._map_mode = True
         self._dismiss_title()
@@ -790,9 +817,16 @@ class CityApp(ShowBase):
         self._world.show()
         self._map_x = 0.0
         self._map_y = 0.0
+        self._map_vx = 0.0
+        self._map_vy = 0.0
+        self._map_height = _MAP_HEIGHT
+        self._sync_map_trees()
         for key in self._keys:
             self._keys[key] = False
         self._bind_map_controls()
+        if hasattr(self, "_prompt_hud"):
+            self._set_prompt_hud_text("WASD pan · Wheel zoom · Backspace menu")
+            self._prompt_hud.show()
         self._update_map_camera()
 
     def _exit_map_mode(self) -> None:
@@ -804,12 +838,55 @@ class CityApp(ShowBase):
             self.taskMgr.remove("map-pan")
         for key in self._keys:
             self._keys[key] = False
+        self._map_vx = 0.0
+        self._map_vy = 0.0
+        self._map_height = _MAP_HEIGHT
+        if hasattr(self, "_prompt_hud"):
+            self._prompt_hud.hide()
+        if hasattr(self, "_trees"):
+            self._trees.show()
+            # Keep trees off the minimap camera (bit 1) like initial setup.
+            self._trees.hide(BitMask32.bit(1))
         self._world.hide()
+        self._show_title_screen()
+
+    def _enter_garage(self) -> None:
+        if self._playing or self._map_mode or self._garage_mode:
+            return
+        if not hasattr(self, "_garage"):
+            return
+        self._garage_mode = True
+        self._dismiss_title()
+        self._world.hide()
+        if hasattr(self, "_clock_text"):
+            self._clock_text.hide()
+        if hasattr(self, "_minimap"):
+            self._minimap.hide()
+        self._garage.open(self._player_car, self._car_look)
+
+    def _exit_garage(self) -> None:
+        if not self._garage_mode:
+            return
+        self._car_look = self._garage.close(save=True)
+        self._garage_mode = False
+        # Snap back to the arterial spawn under the (hidden) city world.
+        mid = self._arterial_center
+        self._player_car.reparentTo(self._world)
+        self._player_car.setPos(mid, mid, self._road_surface_z)
+        self._player_car.setH(0.0)
+        self._player_car.setScale(CAR_MESH_SCALE)
+        self._player_car.show()
         self._show_title_screen()
 
     def _bind_map_controls(self) -> None:
         self.accept("escape", sys.exit)
         self.accept("backspace", self._exit_map_mode)
+        self.accept("wheel_up", self._map_zoom, [_MAP_ZOOM_IN])
+        self.accept("wheel_down", self._map_zoom, [_MAP_ZOOM_OUT])
+        self.accept("=", self._map_zoom, [_MAP_ZOOM_IN])
+        self.accept("+", self._map_zoom, [_MAP_ZOOM_IN])
+        self.accept("-", self._map_zoom, [_MAP_ZOOM_OUT])
+        self.accept("_", self._map_zoom, [_MAP_ZOOM_OUT])
         for key in self._keys:
             self.accept(key, self._set_key, [key, True])
             self.accept(f"{key}-up", self._set_key, [key, False])
@@ -818,44 +895,94 @@ class CityApp(ShowBase):
 
     def _ignore_map_controls(self) -> None:
         self.ignore("backspace")
+        self.ignore("wheel_up")
+        self.ignore("wheel_down")
+        self.ignore("=")
+        self.ignore("+")
+        self.ignore("-")
+        self.ignore("_")
         for key in self._keys:
             self.ignore(key)
             self.ignore(f"{key}-up")
+
+    def _map_zoom(self, factor: float) -> None:
+        if not self._map_mode:
+            return
+        self._map_height = min(
+            _MAP_HEIGHT_MAX,
+            max(_MAP_HEIGHT_MIN, self._map_height * factor),
+        )
+        self._sync_map_trees()
+        self._update_map_camera()
+
+    def _sync_map_trees(self) -> None:
+        """Hide dense woodland when zoomed out; restore it up close."""
+        if not hasattr(self, "_trees"):
+            return
+        if self._map_height <= _MAP_TREES_HEIGHT:
+            self._trees.show()
+            self._trees.hide(BitMask32.bit(1))
+        else:
+            self._trees.hide()
 
     def _map_task(self, task):
         if not self._map_mode:
             return task.cont
 
         dt = min(self.clock.getDt(), 0.05)
-        dx = 0.0
-        dy = 0.0
+        want_x = 0.0
+        want_y = 0.0
         # Screen-aligned pan: W/S north-south, A/D west-east.
         if self._keys["w"]:
-            dy += 1.0
+            want_y += 1.0
         if self._keys["s"]:
-            dy -= 1.0
+            want_y -= 1.0
         if self._keys["a"]:
-            dx -= 1.0
+            want_x -= 1.0
         if self._keys["d"]:
-            dx += 1.0
-        if dx != 0.0 or dy != 0.0:
-            length = math.hypot(dx, dy)
-            dx = dx / length * _MAP_PAN_SPEED * dt
-            dy = dy / length * _MAP_PAN_SPEED * dt
+            want_x += 1.0
+        # Pan slower when zoomed in so one screen-width takes similar time.
+        pan_speed = _MAP_PAN_SPEED * (self._map_height / _MAP_HEIGHT)
+        if want_x != 0.0 or want_y != 0.0:
+            length = math.hypot(want_x, want_y)
+            want_x = want_x / length * pan_speed
+            want_y = want_y / length * pan_speed
+
+        # Ease velocity so frame spikes don't make A/D feel like stuttery turns.
+        blend = 1.0 - math.exp(-_MAP_PAN_SMOOTH * dt)
+        self._map_vx += (want_x - self._map_vx) * blend
+        self._map_vy += (want_y - self._map_vy) * blend
+        if abs(self._map_vx) < 0.05 and want_x == 0.0:
+            self._map_vx = 0.0
+        if abs(self._map_vy) < 0.05 and want_y == 0.0:
+            self._map_vy = 0.0
+
+        if self._map_vx != 0.0 or self._map_vy != 0.0:
             self._map_x = max(
                 _BOUNDS_WEST + _MAP_BOUNDS_PAD,
-                min(_BOUNDS_EAST - _MAP_BOUNDS_PAD, self._map_x + dx),
+                min(_BOUNDS_EAST - _MAP_BOUNDS_PAD, self._map_x + self._map_vx * dt),
             )
             self._map_y = max(
                 _BOUNDS_SOUTH + _MAP_BOUNDS_PAD,
-                min(_BOUNDS_NORTH - _MAP_BOUNDS_PAD, self._map_y + dy),
+                min(_BOUNDS_NORTH - _MAP_BOUNDS_PAD, self._map_y + self._map_vy * dt),
             )
+            # Kill residual velocity when pressed against a map edge.
+            if self._map_x <= _BOUNDS_WEST + _MAP_BOUNDS_PAD and self._map_vx < 0.0:
+                self._map_vx = 0.0
+            elif self._map_x >= _BOUNDS_EAST - _MAP_BOUNDS_PAD and self._map_vx > 0.0:
+                self._map_vx = 0.0
+            if self._map_y <= _BOUNDS_SOUTH + _MAP_BOUNDS_PAD and self._map_vy < 0.0:
+                self._map_vy = 0.0
+            elif self._map_y >= _BOUNDS_NORTH - _MAP_BOUNDS_PAD and self._map_vy > 0.0:
+                self._map_vy = 0.0
             self._update_map_camera()
         return task.cont
 
     def _update_map_camera(self) -> None:
-        self.camera.setPos(self._world, self._map_x, self._map_y, _MAP_HEIGHT)
-        self.camera.lookAt(self._world, self._map_x, self._map_y, 0.0)
+        # Fixed north-up pitch — lookAt straight down is singular (up || view)
+        # and makes the screen roll/flicker while panning with WASD.
+        self.camera.setPos(self._world, self._map_x, self._map_y, self._map_height)
+        self.camera.setHpr(self._world, 0.0, -90.0, 0.0)
 
     def _build_ground(self) -> None:
         ground_top = _ROAD_Z - _ROAD_THICKNESS * 0.5
@@ -1205,13 +1332,17 @@ class CityApp(ShowBase):
             self.taskMgr.add(self._traffic_lights_task, "traffic-lights")
 
     def _traffic_lights_task(self, task):
+        # Map View is a static overview — skip light cycling while browsing.
+        if self._map_mode or self._garage_mode:
+            return task.cont
         self._traffic_light_system.update(task.time)
         return task.cont
 
     def _spawn_player_car(self) -> None:
-        """Yellow player car on the arterial crossroads, sitting on the asphalt."""
+        """Player taxi on the arterial crossroads, sitting on the asphalt."""
         mid = self._arterial_center
-        self._player_car = make_player_car(self._world)
+        self._car_look = load_car_look()
+        self._player_car = make_player_car(self._world, look=self._car_look)
         self._player_car.setPos(mid, mid, self._road_surface_z)
         # Face north along the arterial N–S road.
         self._player_car.setH(0.0)
@@ -1757,7 +1888,8 @@ class CityApp(ShowBase):
         )
 
     def _npc_traffic_task(self, task):
-        if not (self._playing or self._map_mode):
+        # Only while driving — Map View used to keep this live and felt laggy.
+        if not self._playing:
             return task.cont
         # Racing pauses the city fleet; race NPCs tick from _drive_task.
         if self._racing:
@@ -1828,7 +1960,7 @@ class CityApp(ShowBase):
             self.taskMgr.add(self._npc_pedestrians_task, "npc-pedestrians")
 
     def _npc_pedestrians_task(self, task):
-        if not (self._playing or self._map_mode):
+        if not self._playing:
             return task.cont
         # Racing pauses sidewalk traffic so ped bumps don't break race rhythm.
         if self._racing:

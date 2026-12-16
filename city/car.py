@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from panda3d.core import Material, NodePath, TransparencyAttrib
 
 from city.materials import car_material
 from city.mesh import box_instance, cylinder_instance
+
+if TYPE_CHECKING:
+    from city.customization import CarLook
 
 # Sedans were authored ~half as tall as the Free Roam player (~1.29). Scale so
 # a standing ped reads as human-sized next to any car mesh.
@@ -35,10 +40,27 @@ def make_player_car(
     parent: NodePath,
     *,
     colour: tuple[float, float, float] = (0.95, 0.82, 0.12),
+    look: CarLook | None = None,
 ) -> NodePath:
-    """Yellow taxi sedan; local +Y is forward, wheels sit on Z=0."""
+    """Yellow taxi sedan; local +Y is forward, wheels sit on Z=0.
+
+    Body / stripe / rim / underglow use private materials (not the shared
+    ``car_material`` cache) so Garage recolors never tint city traffic.
+    """
     root = parent.attachNewNode("player-car")
-    paint = car_material(colour)
+    body_rgb = look.body if look is not None else colour
+    # Private glossy paint — safe to mutate at runtime.
+    paint = _mat(
+        body_rgb,
+        specular=(0.35, 0.35, 0.32),
+        shininess=40,
+    )
+    stripe_rgb = look.stripe if look is not None else (0.92, 0.93, 0.95)
+    stripe = _mat(
+        stripe_rgb,
+        specular=(0.35, 0.35, 0.32),
+        shininess=40,
+    )
     dark = _mat((0.08, 0.08, 0.09), specular=(0.15, 0.15, 0.15), shininess=20)
     rubber = _mat((0.05, 0.05, 0.05), ambient_scale=0.5, specular=(0.05, 0.05, 0.05), shininess=8)
     rim = _mat((0.55, 0.55, 0.58), specular=(0.45, 0.45, 0.48), shininess=48)
@@ -66,6 +88,13 @@ def make_player_car(
         specular=(0.5, 0.5, 0.35),
         shininess=40,
         emission=(0.45, 0.4, 0.15),
+    )
+    underglow = _mat(
+        (0.35, 0.75, 1.0),
+        ambient_scale=0.2,
+        specular=(0, 0, 0),
+        shininess=1,
+        emission=(0.3, 0.65, 0.85),
     )
 
     # Ride height: wheel radius sets the underbody clearance.
@@ -96,6 +125,15 @@ def make_player_car(
     trunk.setPos(0.0, -0.48, floor_z + 0.22)
     trunk.setP(5.0)
     trunk.setMaterial(paint, 1)
+
+    # --- Optional door stripes (Garage toggle) ---
+    stripe_nodes: list[NodePath] = []
+    for x in (-0.3, 0.3):
+        door = box_instance(root, 0.04, 0.72, 0.11)
+        door.setPos(x, -0.02, floor_z + 0.14)
+        door.setMaterial(stripe, 1)
+        door.hide()
+        stripe_nodes.append(door)
 
     # --- Bumpers ---
     front_bumper = box_instance(root, 0.6, 0.1, 0.1)
@@ -146,15 +184,17 @@ def make_player_car(
         mirror.setPos(x, 0.18, floor_z + 0.34)
         mirror.setMaterial(chrome, 1)
 
-    # --- Taxi roof lamp ---
-    lamp_base = box_instance(root, 0.22, 0.12, 0.04)
+    # --- Taxi roof lamp (group for show/hide) ---
+    lamp_group = root.attachNewNode("taxi-lamp")
+    lamp_base = box_instance(lamp_group, 0.22, 0.12, 0.04)
     lamp_base.setPos(0.0, 0.02, floor_z + 0.5)
     lamp_base.setMaterial(dark, 1)
-    lamp = box_instance(root, 0.2, 0.1, 0.08)
+    lamp = box_instance(lamp_group, 0.2, 0.1, 0.08)
     lamp.setPos(0.0, 0.02, floor_z + 0.56)
     lamp.setMaterial(taxi_lamp, 1)
 
     # --- Wheels ---
+    rim_nodes: list[NodePath] = []
     for x in (-track * 0.5, track * 0.5):
         for y in (wheelbase_y, -wheelbase_y):
             tire = cylinder_instance(root, wheel_r, wheel_w, segments=18)
@@ -164,9 +204,35 @@ def make_player_car(
             hub = cylinder_instance(root, wheel_r * 0.55, wheel_w * 1.05, segments=14)
             hub.setPos(x, y, wheel_r)
             hub.setMaterial(rim, 1)
+            rim_nodes.append(hub)
+
+    # --- Underglow pools (Garage cosmetic; hidden by default) ---
+    glow_root = root.attachNewNode("underglow")
+    glow = box_instance(glow_root, 0.95, 1.35, 0.02)
+    glow.setPos(0.0, 0.0, 0.015)
+    glow.setMaterial(underglow, 1)
+    glow.setLightOff(1)
+    glow.setTransparency(TransparencyAttrib.MAlpha)
+    glow.setColorScale(1, 1, 1, 0.0)
+    glow_root.hide()
+
+    root.setPythonTag("paint_material", paint)
+    root.setPythonTag("paint_nodes", [rocker, hood, cabin, trunk])
+    root.setPythonTag("stripe_material", stripe)
+    root.setPythonTag("stripe_nodes", stripe_nodes)
+    root.setPythonTag("taxi_lamp_node", lamp_group)
+    root.setPythonTag("rim_material", rim)
+    root.setPythonTag("rim_nodes", rim_nodes)
+    root.setPythonTag("underglow_material", underglow)
+    root.setPythonTag("underglow_node", glow_root)
 
     # Slightly longer nose so it reads as a cab, not a van.
     root.setScale(CAR_MESH_SCALE)
+
+    if look is not None:
+        from city.customization import apply_car_look
+
+        apply_car_look(root, look)
     return root
 
 
