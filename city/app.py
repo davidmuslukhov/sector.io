@@ -864,10 +864,10 @@ class CityApp(ShowBase):
             self._minimap.hide()
         self._garage.open(self._player_car, self._car_look)
 
-    def _exit_garage(self) -> None:
+    def _exit_garage(self, save: bool = True, next_mode: str | None = None) -> None:
         if not self._garage_mode:
             return
-        self._car_look = self._garage.close(save=True)
+        self._car_look = self._garage.close(save=save)
         self._garage_mode = False
         # Snap back to the arterial spawn under the (hidden) city world.
         mid = self._arterial_center
@@ -876,7 +876,12 @@ class CityApp(ShowBase):
         self._player_car.setH(0.0)
         self._player_car.setScale(CAR_MESH_SCALE)
         self._player_car.show()
-        self._show_title_screen()
+        if next_mode == "taxi":
+            self._start_driving()
+        elif next_mode == "race":
+            self._start_racing()
+        else:
+            self._show_title_screen()
 
     def _bind_map_controls(self) -> None:
         self.accept("escape", sys.exit)

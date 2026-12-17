@@ -65,8 +65,9 @@ def make_player_car(
     rubber = _mat((0.05, 0.05, 0.05), ambient_scale=0.5, specular=(0.05, 0.05, 0.05), shininess=8)
     rim = _mat((0.55, 0.55, 0.58), specular=(0.45, 0.45, 0.48), shininess=48)
     chrome = _mat((0.72, 0.72, 0.75), specular=(0.7, 0.7, 0.72), shininess=80)
+    glass_rgb = look.glass if look is not None else (0.18, 0.28, 0.38)
     glass = _mat(
-        (0.18, 0.28, 0.38),
+        glass_rgb,
         ambient_scale=0.4,
         specular=(0.55, 0.6, 0.65),
         shininess=90,
@@ -83,11 +84,13 @@ def make_player_car(
         shininess=60,
         emission=(0.25, 0.02, 0.01),
     )
+    lamp_rgb = look.lamp_color if look is not None else (0.98, 0.95, 0.55)
+    lr, lg, lb = lamp_rgb
     taxi_lamp = _mat(
-        (0.98, 0.95, 0.55),
+        lamp_rgb,
         specular=(0.5, 0.5, 0.35),
         shininess=40,
-        emission=(0.45, 0.4, 0.15),
+        emission=(lr * 0.45, lg * 0.42, lb * 0.35),
     )
     underglow = _mat(
         (0.35, 0.75, 1.0),
@@ -221,6 +224,8 @@ def make_player_car(
     root.setPythonTag("stripe_material", stripe)
     root.setPythonTag("stripe_nodes", stripe_nodes)
     root.setPythonTag("taxi_lamp_node", lamp_group)
+    root.setPythonTag("taxi_lamp_material", taxi_lamp)
+    root.setPythonTag("glass_material", glass)
     root.setPythonTag("rim_material", rim)
     root.setPythonTag("rim_nodes", rim_nodes)
     root.setPythonTag("underglow_material", underglow)
