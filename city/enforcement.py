@@ -16,7 +16,7 @@ from panda3d.core import (
 
 from city.car import CAR_MESH_SCALE, make_police_cruiser
 from city.collision import CollisionWorld
-from city.gps import RoadGraph, find_path_astar
+from city.gps import RoadGraph, city_cruise_node_ids, find_path_astar
 from city.mesh import ring_sector_instance
 from city.npc_traffic import _fillet_path, _offset_polyline
 from city.traffic_lights import TrafficLightSystem
@@ -252,7 +252,7 @@ class EnforcementManager:
         self._arterial_index = arterial_index
         self._rng = random.Random(seed)
         self._root = parent.attachNewNode("enforcement")
-        self._node_ids = list(graph.nodes.keys())
+        self._node_ids = city_cruise_node_ids(graph)
         self._arterial_ids = [
             nid for nid in self._node_ids if _is_arterial_node(nid, arterial_index)
         ]

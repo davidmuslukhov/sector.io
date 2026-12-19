@@ -16,6 +16,11 @@ _FARE_PER_UNIT = 0.12
 _MAX_LEG_BONUS = 14.0
 _BONUS_PER_SECOND = 1.6
 
+# Drive-mode shift: short session clock that speed bonuses refill.
+SHIFT_START_SECONDS = 120.0
+SHIFT_SKIP_PENALTY = 8.0
+SHIFT_LOW_TIME = 15.0
+
 
 @dataclass(frozen=True)
 class SpeedTier:
@@ -139,3 +144,61 @@ def estimate_payout(
 
 def format_seconds(seconds: float) -> str:
     return f"{max(0.0, seconds):.1f}s"
+
+
+def format_shift_clock(seconds: float) -> str:
+    """M:SS clock for the remaining shift time."""
+    total = max(0, int(math.ceil(seconds - 1e-9)))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+@dataclass
+class TaxiShift:
+    """Countdown session for Drive mode. Fast fares add time; skips cost it."""
+
+    remaining: float = SHIFT_START_SECONDS
+    fares: int = 0
+    bonus_earned: float = 0.0
+    over: bool = False
+
+    def reset(self) -> None:
+        self.remaining = SHIFT_START_SECONDS
+        self.fares = 0
+        self.bonus_earned = 0.0
+        self.over = False
+
+    def tick(self, dt: float) -> bool:
+        """Advance the clock. Returns True on the frame the shift expires."""
+        if self.over:
+            return False
+        self.remaining = max(0.0, self.remaining - max(0.0, dt))
+        if self.remaining <= 1e-6:
+            self.remaining = 0.0
+            self.over = True
+            return True
+        return False
+
+    def add_bonus(self, seconds: float) -> None:
+        if self.over or seconds <= 0.0:
+            return
+        self.remaining += seconds
+        self.bonus_earned += seconds
+
+    def record_fare(self) -> None:
+        if not self.over:
+            self.fares += 1
+
+    def apply_skip_penalty(self) -> bool:
+        """Charge a skip. Returns True if the penalty ends the shift."""
+        if self.over:
+            return False
+        self.remaining = max(0.0, self.remaining - SHIFT_SKIP_PENALTY)
+        if self.remaining <= 1e-6:
+            self.remaining = 0.0
+            self.over = True
+            return True
+        return False
+
+    @property
+    def low_time(self) -> bool:
+        return (not self.over) and self.remaining <= SHIFT_LOW_TIME

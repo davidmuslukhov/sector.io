@@ -283,6 +283,119 @@ def attach_highway_loop(
     return graph
 
 
+def is_city_cruise_node(node_id: str) -> bool:
+    """True for inner-grid and highway nodes used by ambient traffic."""
+    return node_id.startswith("r") or node_id.startswith("hwy")
+
+
+def city_cruise_node_ids(graph: RoadGraph) -> list[str]:
+    """Node ids NPC traffic and patrols should spawn / cruise on."""
+    return [nid for nid in graph.nodes if is_city_cruise_node(nid)]
+
+
+def attach_outer_roads(
+    graph: RoadGraph,
+    *,
+    highway_half: float,
+    highway_width: float,
+    arterial_x: float,
+    arterial_y: float,
+    north_extend: float,
+    south_extend: float,
+    east_extend: float,
+    west_extend: float,
+    spur_highway_gap: float,
+    collector_offset: float,
+    cross_spacing: float,
+    south_loop_r: float,
+    south_loop_segs: int = 16,
+    z: float = 0.0,
+) -> RoadGraph:
+    """Add airport, university, and east/west spur streets past the highway.
+
+    Matches the visual arterials: N–S road to the airport / campus loop, and
+    E–W ladders whose collectors stop short of the ring so only the arterial
+    crosses the highway.
+    """
+    half = float(highway_half)
+    ax = float(arterial_x)
+    ay = float(arterial_y)
+
+    def ensure(nid: str, x: float, y: float) -> str:
+        if nid not in graph.nodes:
+            graph.add_node(nid, Vec3(x, y, z))
+        return nid
+
+    def link(a: str, b: str) -> None:
+        if a in graph.nodes and b in graph.nodes and a != b:
+            graph.add_edge(a, b)
+
+    # North arterial → airport tip.
+    north_tip = ensure("out-n-tip", ax, half + float(north_extend))
+    if "hwy-n-art" in graph.nodes:
+        link("hwy-n-art", north_tip)
+
+    # South arterial → university loop (north point of the ring).
+    south_tip_y = -(half + float(south_extend))
+    loop_r = float(south_loop_r)
+    loop_cx = ax
+    loop_cy = south_tip_y - loop_r
+    south_tip = ensure("out-s-tip", ax, south_tip_y)
+    if "hwy-s-art" in graph.nodes:
+        link("hwy-s-art", south_tip)
+
+    segs = max(8, int(south_loop_segs))
+    loop_ids = [south_tip]
+    for i in range(1, segs):
+        ang = math.pi * 0.5 - (2.0 * math.pi * i / segs)
+        nid = ensure(
+            f"loop-{i}",
+            loop_cx + loop_r * math.cos(ang),
+            loop_cy + loop_r * math.sin(ang),
+        )
+        loop_ids.append(nid)
+    for a, b in zip(loop_ids, loop_ids[1:]):
+        link(a, b)
+    if len(loop_ids) >= 2:
+        link(loop_ids[-1], loop_ids[0])
+
+    hwy_outer = half + float(highway_width) * 0.5
+    spur_start = hwy_outer + float(spur_highway_gap)
+    spacing = max(1.0, float(cross_spacing))
+    offset_y = float(collector_offset)
+
+    def add_spur(*, sign: float, extend: float, tag: str, hwy_id: str) -> None:
+        tip = half + float(extend)
+        crosses: list[float] = []
+        offset = spur_start + spacing * 0.5
+        while offset < tip - spacing:
+            crosses.append(sign * offset)
+            offset += spacing
+        crosses.append(sign * tip)
+
+        art_ids: list[str] = []
+        north_ids: list[str] = []
+        south_ids: list[str] = []
+        for i, x in enumerate(crosses):
+            art_ids.append(ensure(f"spur-{tag}-a{i}", x, ay))
+            north_ids.append(ensure(f"spur-{tag}-n{i}", x, ay + offset_y))
+            south_ids.append(ensure(f"spur-{tag}-s{i}", x, ay - offset_y))
+            link(north_ids[-1], art_ids[-1])
+            link(art_ids[-1], south_ids[-1])
+        for i in range(len(crosses) - 1):
+            link(art_ids[i], art_ids[i + 1])
+            link(north_ids[i], north_ids[i + 1])
+            link(south_ids[i], south_ids[i + 1])
+        if hwy_id in graph.nodes and art_ids:
+            link(hwy_id, art_ids[0])
+
+    add_spur(sign=1.0, extend=east_extend, tag="e", hwy_id="hwy-e-art")
+    add_spur(sign=-1.0, extend=west_extend, tag="w", hwy_id="hwy-w-art")
+
+    graph.finalize()
+    return graph
+
+
 # ---------------------------------------------------------------------------
 # Pathfinding (A* / Dijkstra)
 # ---------------------------------------------------------------------------
@@ -926,8 +1039,11 @@ __all__ = [
     "RoadGraph",
     "RouteState",
     "attach_highway_loop",
+    "attach_outer_roads",
+    "city_cruise_node_ids",
     "find_path_astar",
     "find_path_dijkstra",
+    "is_city_cruise_node",
     "make_graph_from_centers",
     "make_grid_graph",
     "snap_to_polyline",

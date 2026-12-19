@@ -10,7 +10,7 @@ from panda3d.core import Material, NodePath, Vec3
 
 from city.car import CAR_MESH_SCALE, make_npc_car, npc_headlight_material
 from city.collision import CollisionWorld
-from city.gps import RoadGraph, find_path_astar
+from city.gps import RoadGraph, city_cruise_node_ids, find_path_astar
 from city.traffic_lights import TrafficLightSystem
 
 _NPC_COLOURS: tuple[tuple[float, float, float], ...] = (
@@ -133,7 +133,7 @@ class NpcTraffic:
         self._arterial_index = arterial_index
         self._rng = random.Random(seed)
         self._root = parent.attachNewNode("npc-traffic")
-        self._node_ids = list(graph.nodes.keys())
+        self._node_ids = city_cruise_node_ids(graph)
         self.cars: list[NpcCar] = []
         self.headlight_material = npc_headlight_material()
         self._player_x = 0.0

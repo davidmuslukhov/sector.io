@@ -36,9 +36,12 @@ from city.downtown import build_downtown
 from city.enforcement import EnforcementManager, PlayerDriveState
 from city.fare import (
     FarePayout,
+    SHIFT_SKIP_PENALTY,
+    TaxiShift,
     compute_payout,
     estimate_payout,
     format_seconds,
+    format_shift_clock,
     leg_speed_bonus,
     par_time,
     path_length,
@@ -50,6 +53,7 @@ from city.gps import (
     Navigator,
     PICKUP_LINE_COLOR,
     attach_highway_loop,
+    attach_outer_roads,
     find_path_astar,
     make_graph_from_centers,
 )
@@ -289,6 +293,9 @@ class CityApp(ShowBase):
         self._playing = False
         self._free_roam = False
         self._racing = False
+        self._shift = TaxiShift()
+        self._shift_bonus_flash = ""
+        self._shift_bonus_timer = 0.0
         self._in_vehicle = False
         self._driven_parked: ParkedCar | None = None
         self._map_mode = False
@@ -401,9 +408,12 @@ class CityApp(ShowBase):
             self._race_hud.hide()
         if hasattr(self, "_race_banner"):
             self._race_banner.hide()
+        if hasattr(self, "_shift_hud"):
+            self._shift_hud.hide()
         if hasattr(self, "_loot"):
             self._loot.hide()
         self._cancel_receipt(roll_next=False)
+        self._hide_shift_results()
         self._title_root = DirectFrame(
             frameColor=(1.0, 1.0, 1.0, 1.0),
             frameSize=(-2.0, 2.0, -2.0, 2.0),
@@ -572,13 +582,21 @@ class CityApp(ShowBase):
         self._driven_parked = None
         self._cash = 0.0
         self._bonus_time = 0.0
+        self._shift.reset()
+        self._shift_bonus_flash = ""
+        self._shift_bonus_timer = 0.0
         self._camera_shake = 0.0
+        self._car_speed = 0.0
+        mid = self._arterial_center
+        self._player_car.setPos(mid, mid, self._road_surface_z)
+        self._player_car.setH(0.0)
         self._player_car.show()
         self._player_ped.hide()
         if hasattr(self, "_loot"):
             self._loot.hide()
         if hasattr(self, "_enforcement"):
             self._enforcement.reset()
+        self._hide_shift_results()
         self._dismiss_title()
         self._world.show()
         self._apply_current_atmosphere(update_sky=True)
@@ -591,13 +609,80 @@ class CityApp(ShowBase):
             self._update_patrol_hud()
         if hasattr(self, "_pursuit_hud"):
             self._pursuit_hud.hide()
+        if hasattr(self, "_shift_hud"):
+            self._shift_hud.show()
+            self._update_shift_hud()
         if hasattr(self, "_prompt_hud"):
-            self._prompt_hud.hide()
+            self._set_prompt_hud_text(
+                f"R skip fare (-{SHIFT_SKIP_PENALTY:.0f}s) | Backspace menu"
+            )
+            self._prompt_hud.show()
         self._minimap.show()
         self._minimap.update(self._camera_target())
         self._update_camera()
         if not self.taskMgr.hasTaskNamed("time-of-day"):
             self.taskMgr.add(self._time_task, "time-of-day")
+
+    def _driving_session(self) -> bool:
+        return bool(self._playing and not self._free_roam and not self._racing)
+
+    def _restart_shift(self) -> None:
+        """Start a fresh Drive shift from the TIME UP screen."""
+        if not (self._driving_session() and self._shift.over):
+            return
+        self._playing = False
+        self._start_driving()
+
+    def _exit_driving(self) -> None:
+        if not self._driving_session():
+            return
+        self._maybe_update_taxi_high_score()
+        self._playing = False
+        self._in_vehicle = False
+        self._car_speed = 0.0
+        self._fare_phase = "idle"
+        self._cancel_receipt(roll_next=False)
+        self._hide_shift_results()
+        if hasattr(self, "_gps"):
+            self._gps.clear()
+        if hasattr(self, "_gps_guidance"):
+            self._gps_guidance.clear()
+        if hasattr(self, "_pickup_zone"):
+            self._pickup_zone.hide()
+        if hasattr(self, "_dropoff_zone"):
+            self._dropoff_zone.hide()
+        if hasattr(self, "_passenger"):
+            self._passenger.clear()
+        if hasattr(self, "_enforcement"):
+            self._enforcement.reset()
+        self._ignore_controls()
+        if self.taskMgr.hasTaskNamed("drive-car"):
+            self.taskMgr.remove("drive-car")
+        if self.taskMgr.hasTaskNamed("drag-camera"):
+            self.taskMgr.remove("drag-camera")
+        if hasattr(self, "_prompt_hud"):
+            self._prompt_hud.hide()
+        if hasattr(self, "_score_hud"):
+            self._score_hud.hide()
+        if hasattr(self, "_gps_hud"):
+            self._gps_hud.hide()
+        if hasattr(self, "_fare_hud"):
+            self._fare_hud.hide()
+        if hasattr(self, "_shift_hud"):
+            self._shift_hud.hide()
+        if hasattr(self, "_patrol_hud"):
+            self._patrol_hud.hide()
+        if hasattr(self, "_pursuit_hud"):
+            self._pursuit_hud.hide()
+        if hasattr(self, "_enforcement_flash"):
+            self._enforcement_flash.hide()
+        self._minimap.hide()
+        mid = self._arterial_center
+        self._player_car.setPos(mid, mid, self._road_surface_z)
+        self._player_car.setH(0.0)
+        self._player_car.show()
+        self._world.hide()
+        self._show_title_screen()
 
     def _start_free_roam(self) -> None:
         if self._playing or self._map_mode or self._garage_mode:
@@ -647,6 +732,8 @@ class CityApp(ShowBase):
             self._gps_hud.show()
         if hasattr(self, "_fare_hud"):
             self._fare_hud.hide()
+        if hasattr(self, "_shift_hud"):
+            self._shift_hud.hide()
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.hide()
         if hasattr(self, "_pursuit_hud"):
@@ -745,6 +832,8 @@ class CityApp(ShowBase):
             self._gps_hud.hide()
         if hasattr(self, "_fare_hud"):
             self._fare_hud.hide()
+        if hasattr(self, "_shift_hud"):
+            self._shift_hud.hide()
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.hide()
         if hasattr(self, "_pursuit_hud"):
@@ -1378,6 +1467,24 @@ class CityApp(ShowBase):
             z=self._road_surface_z,
             corner_segs=_HIGHWAY_CORNER_SEGS,
         )
+        # Airport, university loop, and east/west spur neighborhoods.
+        attach_outer_roads(
+            self._gps_graph,
+            highway_half=_HIGHWAY_HALF,
+            highway_width=_HIGHWAY_WIDTH,
+            arterial_x=self._arterial_center,
+            arterial_y=self._arterial_center,
+            north_extend=_ARTERIAL_NORTH_EXTEND,
+            south_extend=_ARTERIAL_SOUTH_EXTEND,
+            east_extend=_ARTERIAL_EAST_EXTEND,
+            west_extend=_ARTERIAL_WEST_EXTEND,
+            spur_highway_gap=_SPUR_HIGHWAY_GAP,
+            collector_offset=_SPUR_COLLECTOR_OFFSET,
+            cross_spacing=_SPUR_CROSS_SPACING,
+            south_loop_r=_SOUTH_LOOP_R,
+            south_loop_segs=_SOUTH_LOOP_SEGS,
+            z=self._road_surface_z,
+        )
         self._gps = Navigator(self._gps_graph, arrival_radius=_GPS_ARRIVAL_RADIUS)
         self._gps_guidance = GuidanceVisuals(
             self._world,
@@ -1446,6 +1553,19 @@ class CityApp(ShowBase):
         )
         self._fare_hud_text = ""
         self._fare_hud.hide()
+        self._shift_hud = OnscreenText(
+            text="SHIFT  2:00",
+            parent=self.a2dTopCenter,
+            pos=(0.0, -0.08),
+            scale=0.062,
+            fg=(0.08, 0.1, 0.12, 0.96),
+            shadow=(1.0, 1.0, 1.0, 0.55),
+            align=TextNode.ACenter,
+            mayChange=True,
+        )
+        self._shift_hud_text = "SHIFT  2:00"
+        self._shift_hud.hide()
+        self._shift_results_root = None
         self._patrol_hud = OnscreenText(
             text="PATROL LEVEL: ☆☆☆☆",
             parent=self.a2dTopRight,
@@ -1533,6 +1653,142 @@ class CityApp(ShowBase):
         self._crosshair.hide()
         self._receipt_root = None
 
+    def _on_taxi_r(self) -> None:
+        if not self._driving_session():
+            return
+        if self._shift.over:
+            self._restart_shift()
+            return
+        self._skip_fare()
+
+    def _skip_fare(self) -> None:
+        """Abandon the current fare and pay the skip penalty."""
+        if not self._driving_session() or self._shift.over:
+            return
+        ended = self._shift.apply_skip_penalty()
+        self._shift_bonus_flash = f"-{SHIFT_SKIP_PENALTY:.0f}s"
+        self._shift_bonus_timer = 1.4
+        self._update_shift_hud()
+        if ended:
+            self._end_shift()
+            return
+        self._roll_new_fare()
+
+    def _tick_shift(self, dt: float) -> None:
+        if self._shift_bonus_timer > 0.0:
+            self._shift_bonus_timer = max(0.0, self._shift_bonus_timer - dt)
+            if self._shift_bonus_timer <= 0.0:
+                self._shift_bonus_flash = ""
+        if self._shift.over:
+            return
+        if self._shift.tick(dt):
+            self._end_shift()
+
+    def _end_shift(self) -> None:
+        """Stop the fare loop and show the TIME UP results board."""
+        if not self._driving_session():
+            return
+        self._shift.over = True
+        self._shift.remaining = 0.0
+        self._fare_phase = "idle"
+        self._cancel_receipt(roll_next=False)
+        if hasattr(self, "_gps"):
+            self._gps.clear()
+        if hasattr(self, "_gps_guidance"):
+            self._gps_guidance.clear()
+        if hasattr(self, "_pickup_zone"):
+            self._pickup_zone.hide()
+        if hasattr(self, "_dropoff_zone"):
+            self._dropoff_zone.hide()
+        if hasattr(self, "_passenger"):
+            self._passenger.clear()
+        if hasattr(self, "_enforcement"):
+            self._enforcement.reset()
+        if hasattr(self, "_pursuit_hud"):
+            self._pursuit_hud.hide()
+        if hasattr(self, "_patrol_hud"):
+            self._patrol_hud.hide()
+        if hasattr(self, "_gps_hud"):
+            self._gps_hud.hide()
+        if hasattr(self, "_fare_hud"):
+            self._fare_hud.hide()
+        self._update_shift_hud()
+        self._show_shift_results()
+        if hasattr(self, "_prompt_hud"):
+            self._set_prompt_hud_text("R new shift | Backspace menu")
+            self._prompt_hud.show()
+
+    def _update_shift_hud(self) -> None:
+        if not hasattr(self, "_shift_hud"):
+            return
+        clock = format_shift_clock(self._shift.remaining)
+        if self._shift.over:
+            text = "TIME UP"
+            color = (0.82, 0.16, 0.12, 0.98)
+        else:
+            text = f"SHIFT  {clock}"
+            if self._shift_bonus_flash:
+                text = f"{text}   {self._shift_bonus_flash}"
+            if self._shift.low_time:
+                color = (0.82, 0.28, 0.08, 0.98)
+            else:
+                color = (0.08, 0.1, 0.12, 0.96)
+        if text != self._shift_hud_text:
+            self._shift_hud_text = text
+            self._shift_hud.setText(text)
+        self._shift_hud.setFg(color)
+
+    def _show_shift_results(self) -> None:
+        self._hide_shift_results()
+        previous_high = self._taxi_high_score
+        self._maybe_update_taxi_high_score()
+        high = self._taxi_high_score
+        new_best = self._cash > previous_high and self._cash > 0.0
+        bonus = (
+            f"Bonus time               +{self._shift.bonus_earned:.0f}s\n"
+            if self._shift.bonus_earned > 0.05
+            else ""
+        )
+        best_line = "NEW HIGH SCORE" if new_best else f"High Score  ${high:.0f}"
+        self._shift_results_root = DirectFrame(
+            frameColor=(0.08, 0.09, 0.1, 0.9),
+            frameSize=(-0.58, 0.58, -0.42, 0.42),
+            pos=(0.0, 0.0, 0.1),
+            parent=self.aspect2d,
+        )
+        DirectLabel(
+            text="TIME UP",
+            parent=self._shift_results_root,
+            pos=(0.0, 0.0, 0.28),
+            scale=0.09,
+            text_fg=(1.0, 0.92, 0.35, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+        )
+        body = (
+            f"Fares                    {self._shift.fares}\n"
+            f"{bonus}"
+            f"TOTAL                    ${self._cash:.0f}\n"
+            f"---------------------\n"
+            f"{best_line}\n"
+            f"R new shift  |  Backspace menu"
+        )
+        DirectLabel(
+            text=body,
+            parent=self._shift_results_root,
+            pos=(0.0, 0.0, -0.02),
+            scale=0.042,
+            text_fg=(0.95, 0.96, 0.98, 1),
+            text_align=TextNode.ACenter,
+            frameColor=(0, 0, 0, 0),
+        )
+
+    def _hide_shift_results(self) -> None:
+        root = getattr(self, "_shift_results_root", None)
+        if root is not None:
+            root.destroy()
+            self._shift_results_root = None
+
     def _pick_far_node(
         self,
         origin: Vec3,
@@ -1563,6 +1819,8 @@ class CityApp(ShowBase):
 
     def _roll_new_fare(self) -> None:
         """Spawn a pickup zone and a drop-off zone; GPS guides to the pickup."""
+        if self._shift.over:
+            return
         self._cancel_receipt(roll_next=False)
         car_pos = self._player_car.getPos()
         pickup_id, pickup = self._pick_far_node(car_pos, min_dist=_GPS_MIN_DEST_DIST)
@@ -1594,7 +1852,7 @@ class CityApp(ShowBase):
         self._pickup_bonus_locked = 0.0
 
         hops = max(0, len(path) - 1)
-        self._gps_status = f"PICKUP  ·  {hops} turns  ·  R new fare"
+        self._gps_status = f"PICKUP  ·  {hops} turns  ·  R skip fare"
         self._gps_hud.show()
         self._score_hud.show()
         self._fare_hud.show()
@@ -1624,7 +1882,7 @@ class CityApp(ShowBase):
             self._dropoff_dist = boarded_dist
             self._dropoff_par = par_time(boarded_dist)
         hops = max(0, len(path) - 1)
-        self._gps_status = f"DROPOFF  ·  {hops} turns  ·  R new fare"
+        self._gps_status = f"DROPOFF  ·  {hops} turns  ·  R skip fare"
         self._update_gps_hud()
         self._update_fare_hud()
 
@@ -1639,7 +1897,13 @@ class CityApp(ShowBase):
         )
         self._cash += payout.total
         self._bonus_time += payout.bonus_time
+        self._shift.record_fare()
+        if payout.bonus_time > 0.0:
+            self._shift.add_bonus(payout.bonus_time)
+            self._shift_bonus_flash = f"+{payout.bonus_time:.0f}s"
+            self._shift_bonus_timer = 1.6
         self._maybe_update_taxi_high_score()
+        self._update_shift_hud()
         self._fare_phase = "idle"
         self._gps.clear()
         self._gps_guidance.clear()
@@ -1661,7 +1925,7 @@ class CityApp(ShowBase):
     def _after_receipt(self, task):
         self._hide_receipt()
         self._fare_receipt_pending = False
-        if self._playing:
+        if self._playing and not self._shift.over:
             self._roll_new_fare()
         return task.done
 
@@ -1675,7 +1939,7 @@ class CityApp(ShowBase):
             # Drop orphan hop-out / thanks when a new fare is forced early.
             if not roll_next:
                 self._passenger.clear()
-        if roll_next and was_pending and self._playing:
+        if roll_next and was_pending and self._playing and not self._shift.over:
             self._roll_new_fare()
 
     def _show_receipt(self, payout: FarePayout) -> None:
@@ -1763,13 +2027,8 @@ class CityApp(ShowBase):
 
     def _update_fare_hud(self) -> None:
         phase = getattr(self, "_fare_phase", "idle")
-        bank_line = ""
-        if self._bonus_time > 0.05:
-            bank_line = f"+{self._bonus_time:.0f}s bank"
         if phase == "pickup":
-            prefix = f"{bank_line}\n" if bank_line else ""
             self._set_fare_hud_text(
-                f"{prefix}"
                 f"Pickup Time  {format_seconds(self._pickup_elapsed)}"
                 f"  /  par {format_seconds(self._pickup_par)}"
             )
@@ -1782,9 +2041,7 @@ class CityApp(ShowBase):
                 dropoff_elapsed=self._dropoff_elapsed,
                 dropoff_par=self._dropoff_par,
             )
-            prefix = f"{bank_line}\n" if bank_line else ""
             self._set_fare_hud_text(
-                f"{prefix}"
                 f"Pickup  {format_seconds(self._pickup_elapsed)}"
                 f"   +${self._pickup_bonus_locked:.0f}\n"
                 f"Dropoff Time  {format_seconds(self._dropoff_elapsed)}"
@@ -1792,7 +2049,7 @@ class CityApp(ShowBase):
                 f"Est. payout  ~${est.total:.0f}  ({est.rank})"
             )
             return
-        self._set_fare_hud_text(bank_line)
+        self._set_fare_hud_text("")
 
     def _update_gps_hud(self) -> None:
         phase = getattr(self, "_fare_phase", "idle")
@@ -1804,7 +2061,7 @@ class CityApp(ShowBase):
         # Turn count tracks the live route as the player moves.
         left = len(self._gps.remaining_waypoints)
         hops = max(0, left - 1)
-        self._gps_status = f"{label}  ·  {hops} turns  ·  R new fare"
+        self._gps_status = f"{label}  ·  {hops} turns  ·  R skip fare"
 
         if self._gps.arrived and phase == "pickup":
             # Sitting on the route end but not yet inside the pad — nudge HUD.
@@ -2231,8 +2488,10 @@ class CityApp(ShowBase):
             self.accept("R", self._restart_race)
             self.accept("backspace", self._exit_racing)
         else:
-            self.accept("r", self._roll_new_fare)
-            self.accept("R", self._roll_new_fare)
+            self.accept("r", self._on_taxi_r)
+            self.accept("R", self._on_taxi_r)
+            self.accept("backspace", self._exit_driving)
+            self.accept("escape", self._exit_driving)
         self.accept("m", self._toggle_full_minimap)
         self.accept("M", self._toggle_full_minimap)
         self.accept("wheel_up", self._zoom, [0.94])
@@ -2715,37 +2974,41 @@ class CityApp(ShowBase):
             else:
                 self._update_prompt_hud()
         else:
-            # Traffic enforcement: scale patrols with earnings, pursue violations.
-            vehicle = self._active_vehicle()
-            if hasattr(self, "_enforcement"):
-                player_state = PlayerDriveState(
-                    x=vehicle.getX(),
-                    y=vehicle.getY(),
-                    speed=self._car_speed,
-                    heading=vehicle.getH(),
-                    hit_solid=getattr(self, "_last_hit_solid", False),
-                    on_arterial=self._is_on_arterial(vehicle.getX(), vehicle.getY()),
-                )
-                events = self._enforcement.update(dt, player_state, self._cash)
-                if events:
-                    self._handle_enforcement_events(events)
-                self._update_patrol_hud()
-                self._update_pursuit_hud()
+            # Settle a drop-off first so a last-second LIGHTNING bonus can
+            # keep the shift alive before the clock expires.
+            if not self._shift.over:
+                # Traffic enforcement: scale patrols with earnings, pursue violations.
+                vehicle = self._active_vehicle()
+                if hasattr(self, "_enforcement"):
+                    player_state = PlayerDriveState(
+                        x=vehicle.getX(),
+                        y=vehicle.getY(),
+                        speed=self._car_speed,
+                        heading=vehicle.getH(),
+                        hit_solid=getattr(self, "_last_hit_solid", False),
+                        on_arterial=self._is_on_arterial(vehicle.getX(), vehicle.getY()),
+                    )
+                    events = self._enforcement.update(dt, player_state, self._cash)
+                    if events:
+                        self._handle_enforcement_events(events)
+                    self._update_patrol_hud()
+                    self._update_pursuit_hud()
+                self._gps.update(self._player_car.getPos())
+                self._tick_fare_timers(dt)
+                self._update_fare_zones()
+                if hasattr(self, "_passenger"):
+                    self._passenger.update(dt, self._player_car)
+                self._gps_guidance.update(self._player_car, self._gps, dt=dt)
+                self._update_gps_hud()
+                self._update_fare_hud()
             if self._enforcement_flash_timer > 0.0:
                 self._enforcement_flash_timer -= dt
                 if self._enforcement_flash_timer <= 0.0:
                     self._enforcement_flash.hide()
             if self._camera_shake > 0.0:
                 self._camera_shake = max(0.0, self._camera_shake - dt)
-
-            self._gps.update(self._player_car.getPos())
-            self._tick_fare_timers(dt)
-            self._update_fare_zones()
-            if hasattr(self, "_passenger"):
-                self._passenger.update(dt, self._player_car)
-            self._gps_guidance.update(self._player_car, self._gps, dt=dt)
-            self._update_gps_hud()
-            self._update_fare_hud()
+            self._tick_shift(dt)
+            self._update_shift_hud()
 
         self._minimap.update(self._camera_target())
         self._update_camera()
