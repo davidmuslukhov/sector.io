@@ -32,6 +32,7 @@ from city.airport import (
 from city.car import CAR_MESH_SCALE, make_player_car
 from city.collision import CollisionWorld
 from city.customization import GarageShowroom, load_car_look
+from city.trails import TrailFX
 from city.downtown import build_downtown
 from city.enforcement import EnforcementManager, PlayerDriveState
 from city.fare import (
@@ -361,6 +362,7 @@ class CityApp(ShowBase):
         self._build_loot()
         self._build_traffic_lights()
         self._spawn_player_car()
+        self._trails = TrailFX(self._world)
         self._spawn_player_pedestrian()
         self._setup_gps()
         self._spawn_npc_traffic()
@@ -368,7 +370,11 @@ class CityApp(ShowBase):
         self._spawn_pedestrians()
         self._spawn_enforcement()
         self._build_lighting()
-        self._garage = GarageShowroom(self, on_exit=self._exit_garage)
+        self._garage = GarageShowroom(
+            self,
+            on_exit=self._exit_garage,
+            on_frame=self._on_garage_frame,
+        )
         self._world.setScale(_WORLD_SCALE)
         # Precip lives under ``_world`` so streaks scale with the city.
         self._precip = PrecipitationFX(self._world)
@@ -592,6 +598,7 @@ class CityApp(ShowBase):
         self._player_car.setH(0.0)
         self._player_car.show()
         self._player_ped.hide()
+        self._clear_trails()
         if hasattr(self, "_loot"):
             self._loot.hide()
         if hasattr(self, "_enforcement"):
@@ -681,6 +688,7 @@ class CityApp(ShowBase):
         self._player_car.setPos(mid, mid, self._road_surface_z)
         self._player_car.setH(0.0)
         self._player_car.show()
+        self._clear_trails()
         self._world.hide()
         self._show_title_screen()
 
@@ -709,6 +717,7 @@ class CityApp(ShowBase):
         self._dropoff_zone.hide()
         self._passenger.clear()
         self._player_car.hide()
+        self._clear_trails()
         mid = self._arterial_center
         self._player_ped.setPos(mid + 2.0, mid + 2.0, self._road_surface_z)
         self._player_ped.setH(0.0)
@@ -812,6 +821,7 @@ class CityApp(ShowBase):
             self._gps_guidance.clear()
         self._player_car.show()
         self._player_ped.hide()
+        self._clear_trails()
         if hasattr(self, "_loot"):
             self._loot.hide()
         if hasattr(self, "_enforcement"):
@@ -857,6 +867,7 @@ class CityApp(ShowBase):
         self._car_speed = 0.0
         self._camera_shake = 0.0
         self._race.restart(self._player_car)
+        self._clear_trails()
         self._reset_chase_camera(on_foot=False)
         if hasattr(self, "_prompt_hud"):
             self._set_prompt_hud_text("R restart · Backspace menu")
@@ -894,6 +905,7 @@ class CityApp(ShowBase):
         self._player_car.setPos(mid, mid, self._road_surface_z)
         self._player_car.setH(0.0)
         self._player_car.show()
+        self._clear_trails()
         self._world.hide()
         self._show_title_screen()
 
@@ -951,6 +963,8 @@ class CityApp(ShowBase):
             self._clock_text.hide()
         if hasattr(self, "_minimap"):
             self._minimap.hide()
+        if hasattr(self, "_trails"):
+            self._trails.set_parent(self._garage.showroom_root)
         self._garage.open(self._player_car, self._car_look)
 
     def _exit_garage(self, save: bool = True, next_mode: str | None = None) -> None:
@@ -958,6 +972,8 @@ class CityApp(ShowBase):
             return
         self._car_look = self._garage.close(save=save)
         self._garage_mode = False
+        if hasattr(self, "_trails"):
+            self._trails.set_parent(self._world)
         # Snap back to the arterial spawn under the (hidden) city world.
         mid = self._arterial_center
         self._player_car.reparentTo(self._world)
@@ -3011,8 +3027,50 @@ class CityApp(ShowBase):
             self._update_shift_hud()
 
         self._minimap.update(self._camera_target())
+        self._update_trail_fx(dt)
         self._update_camera()
         return task.cont
+
+    def _clear_trails(self) -> None:
+        if hasattr(self, "_trails"):
+            self._trails.clear()
+
+    def _on_garage_frame(self, dt: float) -> None:
+        if not hasattr(self, "_trails") or not self._garage_mode:
+            return
+        look = self._garage.look
+        self._trails.update(
+            self._player_car,
+            dt=dt,
+            speed=10.0,
+            style=look.trail_style,
+            color=look.trail,
+            length=look.trail_length,
+            preview=True,
+        )
+
+    def _update_trail_fx(self, dt: float) -> None:
+        if not hasattr(self, "_trails"):
+            return
+        driving_taxi = (
+            self._playing
+            and self._in_vehicle
+            and not self._in_plane
+            and self._driven_parked is None
+            and not self._player_car.isHidden()
+        )
+        if not driving_taxi:
+            self._trails.clear()
+            return
+        look = self._car_look
+        self._trails.update(
+            self._player_car,
+            dt=dt,
+            speed=self._car_speed,
+            style=look.trail_style,
+            color=look.trail,
+            length=look.trail_length,
+        )
 
     def _tick_race(self, dt: float) -> None:
         vehicle = self._player_car

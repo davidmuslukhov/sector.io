@@ -19,6 +19,7 @@ from panda3d.core import (
 )
 
 from city.mesh import box_instance
+from city.trails import TRAIL_LENGTH_IDS, TRAIL_LENGTHS, TRAIL_STYLE_IDS, TRAIL_STYLES, trail_style_label
 
 if TYPE_CHECKING:
     from direct.showbase.ShowBase import ShowBase
@@ -31,6 +32,7 @@ DEFAULT_STRIPE = (0.92, 0.93, 0.95)
 DEFAULT_UNDERGLOW = (0.35, 0.75, 1.0)
 DEFAULT_GLASS = (0.18, 0.28, 0.38)
 DEFAULT_LAMP = (0.98, 0.95, 0.55)
+DEFAULT_TRAIL = (0.35, 0.75, 1.0)
 
 SLOT_COUNT = 4
 
@@ -84,6 +86,16 @@ LAMP_PRESETS: list[tuple[str, tuple[float, float, float]]] = [
     ("Pink", (0.95, 0.35, 0.7)),
 ]
 
+TRAIL_PRESETS: list[tuple[str, tuple[float, float, float]]] = [
+    ("Ice", (0.35, 0.75, 1.0)),
+    ("Pink", (0.95, 0.2, 0.65)),
+    ("Lime", (0.35, 0.95, 0.2)),
+    ("Gold", (0.95, 0.72, 0.18)),
+    ("Red", (0.95, 0.18, 0.12)),
+    ("White", (0.92, 0.94, 1.0)),
+    ("Purple", (0.62, 0.28, 0.95)),
+]
+
 RIM_PRESETS: list[tuple[str, tuple[float, float, float], tuple[float, float, float], float]] = [
     ("Chrome", (0.55, 0.55, 0.58), (0.45, 0.45, 0.48), 48.0),
     ("Gunmetal", (0.22, 0.23, 0.26), (0.28, 0.28, 0.3), 36.0),
@@ -110,6 +122,9 @@ class CarLook:
     underglow: tuple[float, float, float] = DEFAULT_UNDERGLOW
     glass: tuple[float, float, float] = DEFAULT_GLASS
     lamp_color: tuple[float, float, float] = DEFAULT_LAMP
+    trail_style: str = "off"
+    trail: tuple[float, float, float] = DEFAULT_TRAIL
+    trail_length: str = "medium"
 
     def copy(self) -> CarLook:
         return CarLook(
@@ -122,6 +137,9 @@ class CarLook:
             underglow=tuple(self.underglow),  # type: ignore[arg-type]
             glass=tuple(self.glass),  # type: ignore[arg-type]
             lamp_color=tuple(self.lamp_color),  # type: ignore[arg-type]
+            trail_style=self.trail_style,
+            trail=tuple(self.trail),  # type: ignore[arg-type]
+            trail_length=self.trail_length,
         )
 
 
@@ -142,6 +160,9 @@ def _make_liveries() -> list[tuple[str, CarLook]]:
                 underglow_enabled=False,
                 glass=(0.08, 0.09, 0.1),
                 lamp_color=DEFAULT_LAMP,
+                trail_style="smoke",
+                trail=(0.85, 0.88, 0.92),
+                trail_length="medium",
             ),
         ),
         (
@@ -156,6 +177,9 @@ def _make_liveries() -> list[tuple[str, CarLook]]:
                 underglow=(0.35, 0.95, 0.2),
                 glass=(0.1, 0.22, 0.45),
                 lamp_color=DEFAULT_LAMP,
+                trail_style="neon",
+                trail=(0.35, 0.95, 0.2),
+                trail_length="long",
             ),
         ),
         (
@@ -169,6 +193,9 @@ def _make_liveries() -> list[tuple[str, CarLook]]:
                 underglow_enabled=False,
                 glass=DEFAULT_GLASS,
                 lamp_color=(0.95, 0.15, 0.1),
+                trail_style="fire",
+                trail=(0.95, 0.42, 0.08),
+                trail_length="medium",
             ),
         ),
         (
@@ -183,6 +210,9 @@ def _make_liveries() -> list[tuple[str, CarLook]]:
                 underglow=(0.95, 0.2, 0.65),
                 glass=(0.08, 0.09, 0.1),
                 lamp_color=(0.95, 0.35, 0.7),
+                trail_style="dual",
+                trail=(0.95, 0.2, 0.65),
+                trail_length="long",
             ),
         ),
     ]
@@ -216,6 +246,12 @@ def car_look_from_dict(raw: object) -> CarLook:
     rim = raw.get("rim", "Chrome")
     if not isinstance(rim, str) or rim not in {name for name, *_ in RIM_PRESETS}:
         rim = "Chrome"
+    trail_style = raw.get("trail_style", "off")
+    if not isinstance(trail_style, str) or trail_style not in TRAIL_STYLE_IDS:
+        trail_style = "off"
+    trail_length = raw.get("trail_length", "medium")
+    if not isinstance(trail_length, str) or trail_length not in TRAIL_LENGTH_IDS:
+        trail_length = "medium"
     return CarLook(
         body=_rgb_tuple(raw.get("body"), DEFAULT_BODY),
         stripe_enabled=bool(raw.get("stripe_enabled", False)),
@@ -226,6 +262,9 @@ def car_look_from_dict(raw: object) -> CarLook:
         underglow=_rgb_tuple(raw.get("underglow"), DEFAULT_UNDERGLOW),
         glass=_rgb_tuple(raw.get("glass"), DEFAULT_GLASS),
         lamp_color=_rgb_tuple(raw.get("lamp_color"), DEFAULT_LAMP),
+        trail_style=trail_style,
+        trail=_rgb_tuple(raw.get("trail"), DEFAULT_TRAIL),
+        trail_length=trail_length,
     )
 
 
@@ -454,9 +493,11 @@ class GarageShowroom:
         app: ShowBase,
         *,
         on_exit: Callable[[bool, NextMode], None] | None = None,
+        on_frame: Callable[[float], None] | None = None,
     ) -> None:
         self._app = app
         self._on_exit = on_exit
+        self._on_frame = on_frame
         self._look = default_car_look()
         self._original = default_car_look()
         self._slots = load_slots()
@@ -560,6 +601,10 @@ class GarageShowroom:
     @property
     def look(self) -> CarLook:
         return self._look
+
+    @property
+    def showroom_root(self) -> NodePath:
+        return self._root
 
     @property
     def is_open(self) -> bool:
@@ -858,7 +903,7 @@ class GarageShowroom:
         self._hint_label = self._ui_label(
             "Drag orbit  |  Wheel zoom  |  A/D spin  |  R view  |  Backspace save  |  Esc cancel",
             parent=self._ui,
-            pos=(0.0, 0.0, -0.9),
+            pos=(0.0, 0.0, -0.935),
             scale=0.024,
             fg=_UI_MUTED,
         )
@@ -905,9 +950,9 @@ class GarageShowroom:
 
         # Tabs sit in the bottom dock, not over the car.
         self._category_buttons = {}
-        categories = ("Paint", "Stripe", "Details", "Style", "Slots")
+        categories = ("Paint", "Stripe", "Details", "Trail", "Style", "Slots")
         for i, name in enumerate(categories):
-            x = -1.05 + i * 0.3
+            x = -0.90 + i * 0.24
             btn = self._ui_button(
                 name,
                 parent=self._ui,
@@ -1003,6 +1048,8 @@ class GarageShowroom:
             self._build_stripe_panel(frame)
         elif self._category == "Details":
             self._build_details_panel(frame)
+        elif self._category == "Trail":
+            self._build_trail_panel(frame)
         elif self._category == "Style":
             self._build_style_panel(frame)
         else:
@@ -1184,6 +1231,81 @@ class GarageShowroom:
                 pad=(0.34, 0.2),
             )
 
+    def _build_trail_panel(self, frame: DirectFrame) -> None:
+        for i, (style_id, label) in enumerate(TRAIL_STYLES):
+            x = -0.90 + i * 0.29
+            selected = self._look.trail_style == style_id
+            swatch = self._look.trail if style_id != "off" else (0.28, 0.26, 0.32)
+            if style_id == "rainbow":
+                swatch = (0.85, 0.35, 0.75)
+            elif style_id == "fire":
+                swatch = (0.95, 0.42, 0.08)
+            elif style_id == "smoke":
+                swatch = (0.62, 0.64, 0.68)
+            self._make_swatch(
+                frame,
+                text=label,
+                rgb=swatch,
+                pos=(x, 0.0, 0.08),
+                selected=selected,
+                command=self._pick_trail_style,
+                extra_args=[style_id],
+                scale=0.024,
+                pad=(0.36, 0.2),
+            )
+
+        for i, (length_id, label) in enumerate(TRAIL_LENGTHS):
+            x = -0.72 + i * 0.32
+            self._ui_button(
+                label,
+                parent=frame,
+                pos=(x, 0.0, -0.08),
+                command=self._pick_trail_length,
+                extra_args=[length_id],
+                frame_color=_UI_CHIP_ON if self._look.trail_length == length_id else _UI_CHIP,
+                text_fg=_UI_INK,
+                scale=0.024,
+                pad=(0.34, 0.16),
+            )
+        self._ui_button(
+            "< Hue",
+            parent=frame,
+            pos=(0.42, 0.0, -0.08),
+            command=self._nudge_trail_hue,
+            extra_args=[-1.0 / 24.0],
+            frame_color=_UI_HUE,
+            text_fg=_UI_INK,
+            scale=0.024,
+            pad=(0.32, 0.16),
+        )
+        self._ui_button(
+            "Hue >",
+            parent=frame,
+            pos=(0.82, 0.0, -0.08),
+            command=self._nudge_trail_hue,
+            extra_args=[1.0 / 24.0],
+            frame_color=_UI_HUE,
+            text_fg=_UI_INK,
+            scale=0.024,
+            pad=(0.32, 0.16),
+        )
+
+        colors_on = self._look.trail_style not in {"off", "rainbow"}
+        for i, (name, rgb) in enumerate(TRAIL_PRESETS):
+            x = -0.88 + i * 0.28
+            selected = colors_on and all(abs(a - b) < 0.02 for a, b in zip(self._look.trail, rgb))
+            self._make_swatch(
+                frame,
+                text=name,
+                rgb=rgb,
+                pos=(x, 0.0, -0.14),
+                selected=selected,
+                command=self._pick_trail_color,
+                extra_args=[rgb],
+                scale=0.022,
+                pad=(0.32, 0.18),
+            )
+
     def _build_style_panel(self, frame: DirectFrame) -> None:
         for i, (name, look) in enumerate(LIVERIES):
             x = -0.95 + i * 0.42
@@ -1248,6 +1370,8 @@ class GarageShowroom:
             bits.append("lamp")
         if self._look.underglow_enabled:
             bits.append("glow")
+        if self._look.trail_style != "off":
+            bits.append(trail_style_label(self._look.trail_style).lower())
         self._status_label["text"] = "  -  ".join(bits)
 
     def _apply(self) -> None:
@@ -1297,6 +1421,32 @@ class GarageShowroom:
     def _pick_lamp_color(self, rgb: tuple[float, float, float]) -> None:
         self._look.lamp_color = rgb
         self._look.roof_lamp = True
+        self._apply()
+
+    def _pick_trail_style(self, style: str) -> None:
+        if style not in TRAIL_STYLE_IDS:
+            return
+        self._look.trail_style = style
+        self._apply()
+
+    def _pick_trail_length(self, length: str) -> None:
+        if length not in TRAIL_LENGTH_IDS:
+            return
+        self._look.trail_length = length
+        if self._look.trail_style == "off":
+            self._look.trail_style = "neon"
+        self._apply()
+
+    def _pick_trail_color(self, rgb: tuple[float, float, float]) -> None:
+        self._look.trail = rgb
+        if self._look.trail_style in {"off", "rainbow"}:
+            self._look.trail_style = "neon"
+        self._apply()
+
+    def _nudge_trail_hue(self, delta: float) -> None:
+        self._look.trail = shift_body_hue(self._look.trail, delta)
+        if self._look.trail_style in {"off", "rainbow"}:
+            self._look.trail_style = "neon"
         self._apply()
 
     def _apply_livery(self, index: int) -> None:
@@ -1378,4 +1528,6 @@ class GarageShowroom:
                 glow.setColorScale(1, 1, 1, pulse)
 
         self._update_camera()
+        if self._on_frame is not None:
+            self._on_frame(dt)
         return task.cont
