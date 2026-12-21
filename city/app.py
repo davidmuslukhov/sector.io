@@ -58,7 +58,7 @@ from city.gps import (
     find_path_astar,
     make_graph_from_centers,
 )
-from city.gun import GunState
+from city.gun import WEAPON_SLOTS, GunState
 from city.loot import LootManager
 from city.materials import building_material, highway_material, lawn_material, road_material
 from city.mesh import box_instance, ring_sector_instance
@@ -83,7 +83,7 @@ from city.player import (
     make_player_pedestrian,
     reset_player_anim,
     set_parachute_visible,
-    set_pistol_visible,
+    set_weapon_visible,
     update_player_anim,
 )
 from city.residential import build_townhouses
@@ -1655,7 +1655,7 @@ class CityApp(ShowBase):
         )
         self._race_banner_text = ""
         self._race_banner.hide()
-        # Screen-center crosshair while the Free Roam pistol is drawn.
+        # Screen-center crosshair while a Free Roam gun is drawn.
         self._crosshair = OnscreenText(
             text="+",
             parent=self.aspect2d,
@@ -2497,6 +2497,8 @@ class CityApp(ShowBase):
             self.accept("E", self._on_interact)
             self.accept("q", self._toggle_gun)
             self.accept("Q", self._toggle_gun)
+            for slot in WEAPON_SLOTS:
+                self.accept(slot, self._select_gun_slot, [slot])
             self.accept("mouse3", self._on_rmb)
             self.accept("backspace", self._exit_free_roam)
         elif self._racing:
@@ -2530,6 +2532,8 @@ class CityApp(ShowBase):
         self.ignore("E")
         self.ignore("q")
         self.ignore("Q")
+        for slot in WEAPON_SLOTS:
+            self.ignore(slot)
         self.ignore("mouse3")
         self.ignore("backspace")
         self.ignore("m")
@@ -2591,16 +2595,21 @@ class CityApp(ShowBase):
         self._set_prompt_hud_text(f"+${payout:.0f}")
         self._enforcement_flash_timer = 1.2
 
-    def _holster_gun(self) -> None:
-        """Force-unequip the Free Roam pistol (vehicle enter / session end)."""
-        if hasattr(self, "_gun"):
-            self._gun.equipped = False
-        if hasattr(self, "_player_ped"):
-            set_pistol_visible(self._player_ped, False)
+    def _sync_weapon_visual(self) -> None:
+        """Show the selected gun, or hide every gun when holstered."""
+        if hasattr(self, "_player_ped") and hasattr(self, "_gun"):
+            weapon = self._gun.weapon_id if self._gun.equipped else None
+            set_weapon_visible(self._player_ped, weapon)
         self._update_crosshair()
 
+    def _holster_gun(self) -> None:
+        """Force-unequip the Free Roam gun (vehicle enter / session end)."""
+        if hasattr(self, "_gun"):
+            self._gun.equipped = False
+        self._sync_weapon_visual()
+
     def _toggle_gun(self) -> None:
-        """Q: equip / unequip pistol while Free Roam on foot."""
+        """Q: equip / unequip the selected gun while Free Roam on foot."""
         if not (self._playing and self._free_roam):
             return
         if self._in_vehicle or self._parachuting:
@@ -2608,12 +2617,27 @@ class CityApp(ShowBase):
         self._gun.equipped = not self._gun.equipped
         if self._gun.equipped:
             self._punch_t = 0.0
-        set_pistol_visible(self._player_ped, self._gun.equipped)
-        self._update_crosshair()
+        self._sync_weapon_visual()
+        self._update_prompt_hud()
+
+    def _select_gun_slot(self, slot: str) -> None:
+        """1–0: draw that gun. Empty slots stay reserved for later weapons."""
+        if not (self._playing and self._free_roam):
+            return
+        if self._in_vehicle or self._parachuting:
+            return
+        weapon = WEAPON_SLOTS.get(slot)
+        if weapon is None:
+            return
+        if not self._gun.select(weapon):
+            return
+        self._gun.equipped = True
+        self._punch_t = 0.0
+        self._sync_weapon_visual()
         self._update_prompt_hud()
 
     def _update_crosshair(self) -> None:
-        """Show a center reticle only while the pistol is equipped on foot."""
+        """Show a center reticle only while a gun is equipped on foot."""
         if not hasattr(self, "_crosshair"):
             return
         show = (
@@ -2638,7 +2662,7 @@ class CityApp(ShowBase):
         if self._gun.equipped:
             ped = self._player_ped
             if self._gun.try_fire(ped.getX(), ped.getY(), ped.getH()):
-                self._camera_shake = max(self._camera_shake, 0.18)
+                self._camera_shake = max(self._camera_shake, self._gun.fire_shake)
                 self._update_prompt_hud()
             return
         self._try_punch()
@@ -2863,13 +2887,16 @@ class CityApp(ShowBase):
             return
         if self._gun.equipped:
             if self._gun.reloading:
-                self._set_prompt_hud_text("Reloading… · Q Holster")
+                self._set_prompt_hud_text(
+                    f"Reloading… · {self._gun.weapon_name} · Q Holster"
+                )
             else:
                 self._set_prompt_hud_text(
-                    f"RMB Fire · Q Holster · {self._gun.ammo}/{self._gun.mag_size}"
+                    f"RMB Fire · Q Holster · {self._gun.weapon_name} "
+                    f"{self._gun.ammo}/{self._gun.mag_size}"
                 )
             return
-        self._set_prompt_hud_text("Q Equip · RMB Punch")
+        self._set_prompt_hud_text("1 Pistol · 2 Shotgun · Q Equip · RMB Punch")
 
     def _highway_centerline_dist(self, x: float, y: float) -> float:
         """Distance to the rounded-rect highway centerline."""
@@ -3293,6 +3320,7 @@ class CityApp(ShowBase):
             airborne=not grounded,
             surface_z=self._road_surface_z + self._ped_air_z,
             armed=self._gun.equipped,
+            two_handed=self._gun.equipped and self._gun.two_handed,
             punch_t=self._punch_t,
             punch_duration=_PUNCH_DURATION,
         )

@@ -1,4 +1,4 @@
-"""Free Roam pistol: equip, fire, reload, and short-lived bullets."""
+"""Free Roam guns: pistol, pump shotgun, fire, reload, and short-lived bullets."""
 
 from __future__ import annotations
 
@@ -10,13 +10,68 @@ from panda3d.core import Material, NodePath
 from city.mesh import box_instance
 from city.pedestrians import NpcPedestrians
 
-_MAG_SIZE = 6
+WEAPON_PISTOL = "pistol"
+WEAPON_SHOTGUN = "shotgun"
+
+# Keyboard slots 1–0. Empty slots are reserved for later guns.
+WEAPON_SLOTS: dict[str, str | None] = {
+    "1": WEAPON_PISTOL,
+    "2": WEAPON_SHOTGUN,
+    "3": None,
+    "4": None,
+    "5": None,
+    "6": None,
+    "7": None,
+    "8": None,
+    "9": None,
+    "0": None,
+}
+
 _RELOAD_S = 5.0
 _BULLET_SPEED = 42.0
 _BULLET_LIFE = 0.85
 _BULLET_HIT_RADIUS = 0.35
 _MUZZLE_FORWARD = 0.55
 _BULLET_Z = 0.95
+
+
+@dataclass(frozen=True)
+class WeaponSpec:
+    """Stats and projectile shape for one Free Roam gun."""
+
+    weapon_id: str
+    name: str
+    mag_size: int
+    pellets: int = 1
+    spread_deg: float = 0.0
+    bullet_speed: float = _BULLET_SPEED
+    bullet_life: float = _BULLET_LIFE
+    hit_radius: float = _BULLET_HIT_RADIUS
+    muzzle_forward: float = _MUZZLE_FORWARD
+    fire_shake: float = 0.18
+    bullet_size: tuple[float, float, float] = (0.06, 0.14, 0.06)
+
+
+WEAPONS: dict[str, WeaponSpec] = {
+    WEAPON_PISTOL: WeaponSpec(
+        weapon_id=WEAPON_PISTOL,
+        name="Pistol",
+        mag_size=6,
+    ),
+    WEAPON_SHOTGUN: WeaponSpec(
+        weapon_id=WEAPON_SHOTGUN,
+        name="Shotgun",
+        mag_size=4,
+        pellets=6,
+        spread_deg=9.0,
+        bullet_speed=34.0,
+        bullet_life=0.42,
+        hit_radius=0.42,
+        muzzle_forward=0.78,
+        fire_shake=0.34,
+        bullet_size=(0.05, 0.09, 0.05),
+    ),
+}
 
 
 def _mat(
@@ -57,6 +112,42 @@ def make_pistol(parent: NodePath) -> NodePath:
     return root
 
 
+def make_shotgun(parent: NodePath) -> NodePath:
+    """Procedural pump shotgun; local +Y is barrel-forward. Hidden by default."""
+    root = parent.attachNewNode("shotgun")
+    metal = _mat((0.16, 0.16, 0.18))
+    dark = _mat((0.1, 0.1, 0.11), shininess=28.0)
+    wood = _mat((0.38, 0.24, 0.12), ambient_scale=0.42, shininess=10.0)
+    pump_mat = _mat((0.22, 0.14, 0.08), ambient_scale=0.4, shininess=8.0)
+
+    receiver = box_instance(root, 0.07, 0.22, 0.09)
+    receiver.setPos(0.0, 0.02, 0.03)
+    receiver.setMaterial(metal, 1)
+
+    barrel = box_instance(root, 0.04, 0.46, 0.04)
+    barrel.setPos(0.0, 0.34, 0.05)
+    barrel.setMaterial(dark, 1)
+
+    tube = box_instance(root, 0.03, 0.38, 0.03)
+    tube.setPos(0.0, 0.3, 0.01)
+    tube.setMaterial(metal, 1)
+
+    pump = box_instance(root, 0.06, 0.12, 0.055)
+    pump.setPos(0.0, 0.22, 0.005)
+    pump.setMaterial(pump_mat, 1)
+
+    grip = box_instance(root, 0.05, 0.07, 0.13)
+    grip.setPos(0.0, -0.04, -0.06)
+    grip.setMaterial(wood, 1)
+
+    stock = box_instance(root, 0.05, 0.22, 0.08)
+    stock.setPos(0.0, -0.2, -0.01)
+    stock.setMaterial(wood, 1)
+
+    root.hide()
+    return root
+
+
 @dataclass
 class _Bullet:
     node: NodePath
@@ -64,37 +155,72 @@ class _Bullet:
     y: float
     vx: float
     vy: float
+    life: float
+    hit_radius: float
     age: float = 0.0
 
 
 @dataclass
 class GunState:
-    """Ammo, reload timer, and live projectiles for the Free Roam pistol."""
+    """Ammo, reload timers, and live projectiles for Free Roam guns."""
 
     world: NodePath
     surface_z: float = 0.0
     equipped: bool = False
-    ammo: int = _MAG_SIZE
-    reload_t: float = 0.0
+    weapon_id: str = WEAPON_PISTOL
     bullets: list[_Bullet] = field(default_factory=list)
     _bullet_root: NodePath | None = field(default=None, repr=False)
+    _ammo: dict[str, int] = field(default_factory=dict, repr=False)
+    _reload_t: dict[str, float] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self._bullet_root = self.world.attachNewNode("gun-bullets")
+        self._reset_mags()
+
+    def _reset_mags(self) -> None:
+        self._ammo = {wid: spec.mag_size for wid, spec in WEAPONS.items()}
+        self._reload_t = {wid: 0.0 for wid in WEAPONS}
+
+    @property
+    def spec(self) -> WeaponSpec:
+        return WEAPONS[self.weapon_id]
+
+    @property
+    def weapon_name(self) -> str:
+        return self.spec.name
 
     @property
     def mag_size(self) -> int:
-        return _MAG_SIZE
+        return self.spec.mag_size
+
+    @property
+    def ammo(self) -> int:
+        return self._ammo[self.weapon_id]
+
+    @property
+    def two_handed(self) -> bool:
+        return self.weapon_id == WEAPON_SHOTGUN
+
+    @property
+    def fire_shake(self) -> float:
+        return self.spec.fire_shake
 
     @property
     def reloading(self) -> bool:
-        return self.reload_t > 0.0
+        return self._reload_t[self.weapon_id] > 0.0
+
+    def select(self, weapon_id: str) -> bool:
+        """Switch the drawn gun. Returns False if that weapon is not implemented."""
+        if weapon_id not in WEAPONS:
+            return False
+        self.weapon_id = weapon_id
+        return True
 
     def reset_session(self) -> None:
-        """Full magazine, holstered, clear projectiles (start of Free Roam)."""
+        """Full magazines, pistol selected, holstered, clear projectiles."""
         self.equipped = False
-        self.ammo = _MAG_SIZE
-        self.reload_t = 0.0
+        self.weapon_id = WEAPON_PISTOL
+        self._reset_mags()
         self.clear_bullets()
 
     def clear_bullets(self) -> None:
@@ -104,40 +230,55 @@ class GunState:
         self.bullets.clear()
 
     def try_fire(self, origin_x: float, origin_y: float, heading_deg: float) -> bool:
-        """Spawn one bullet along heading. Returns False if blocked."""
+        """Spawn pellet(s) along heading. Returns False if blocked."""
         if not self.equipped or self.ammo <= 0 or self.reloading:
             return False
-        heading = math.radians(heading_deg)
-        fx = -math.sin(heading)
-        fy = math.cos(heading)
-        bx = origin_x + fx * _MUZZLE_FORWARD
-        by = origin_y + fy * _MUZZLE_FORWARD
-        node = box_instance(self._bullet_root, 0.06, 0.14, 0.06)
+        spec = self.spec
         brass = _mat((0.92, 0.78, 0.28), ambient_scale=0.5, shininess=60.0)
-        node.setMaterial(brass, 1)
-        node.setPos(bx, by, self.surface_z + _BULLET_Z)
-        node.setH(heading_deg)
-        self.bullets.append(
-            _Bullet(
-                node=node,
-                x=bx,
-                y=by,
-                vx=fx * _BULLET_SPEED,
-                vy=fy * _BULLET_SPEED,
+        sx, sy, sz = spec.bullet_size
+        pellets = max(1, spec.pellets)
+        for i in range(pellets):
+            if pellets == 1:
+                yaw = 0.0
+            else:
+                yaw = -spec.spread_deg + (2.0 * spec.spread_deg) * i / (pellets - 1)
+            shot_h = heading_deg + yaw
+            heading = math.radians(shot_h)
+            fx = -math.sin(heading)
+            fy = math.cos(heading)
+            bx = origin_x + fx * spec.muzzle_forward
+            by = origin_y + fy * spec.muzzle_forward
+            node = box_instance(self._bullet_root, sx, sy, sz)
+            node.setMaterial(brass, 1)
+            node.setPos(bx, by, self.surface_z + _BULLET_Z)
+            node.setH(shot_h)
+            self.bullets.append(
+                _Bullet(
+                    node=node,
+                    x=bx,
+                    y=by,
+                    vx=fx * spec.bullet_speed,
+                    vy=fy * spec.bullet_speed,
+                    life=spec.bullet_life,
+                    hit_radius=spec.hit_radius,
+                )
             )
-        )
-        self.ammo -= 1
-        if self.ammo <= 0:
-            self.reload_t = _RELOAD_S
+        self._ammo[self.weapon_id] -= 1
+        if self._ammo[self.weapon_id] <= 0:
+            self._reload_t[self.weapon_id] = _RELOAD_S
         return True
 
     def update(self, dt: float, pedestrians: NpcPedestrians | None) -> float:
-        """Advance reload + bullets. Returns camera-shake strength from hits."""
+        """Advance reloads + bullets. Returns camera-shake strength from hits."""
         shake = 0.0
-        if self.reload_t > 0.0:
-            self.reload_t = max(0.0, self.reload_t - dt)
-            if self.reload_t <= 0.0:
-                self.ammo = _MAG_SIZE
+        for wid, spec in WEAPONS.items():
+            reload_t = self._reload_t[wid]
+            if reload_t <= 0.0:
+                continue
+            reload_t = max(0.0, reload_t - dt)
+            self._reload_t[wid] = reload_t
+            if reload_t <= 0.0:
+                self._ammo[wid] = spec.mag_size
 
         alive: list[_Bullet] = []
         for b in self.bullets:
@@ -153,14 +294,14 @@ class GunState:
                 hit_shake = pedestrians.hit_by_shot(
                     b.x,
                     b.y,
-                    _BULLET_HIT_RADIUS,
+                    b.hit_radius,
                     heading_deg=heading,
                 )
                 if hit_shake > 0.0:
                     shake = max(shake, hit_shake)
                     hit = True
 
-            if hit or b.age >= _BULLET_LIFE:
+            if hit or b.age >= b.life:
                 if b.node is not None and not b.node.isEmpty():
                     b.node.removeNode()
                 continue
