@@ -15,6 +15,7 @@ from panda3d.core import (
 )
 
 from city.car import CAR_MESH_SCALE, make_police_cruiser
+from city.crime import response_for_stars
 from city.collision import CollisionWorld
 from city.gps import RoadGraph, city_cruise_node_ids, find_path_astar
 from city.mesh import ring_sector_instance
@@ -76,6 +77,11 @@ _PATH_TANGENT_BLEND = 0.40
 _STATE_PATROL = "PATROL"
 _STATE_PURSUIT = "PURSUIT"
 _STATE_COOLDOWN = "COOLDOWN"
+
+# Free Roam crime fleet: small ambient patrol, then star-scaled response.
+_CRIME_AMBIENT = 2
+_CRIME_SPAWN_INTERVAL = 10.0
+_CRIME_FIRST_SPAWN = 2.0
 
 
 @dataclass(frozen=True)
@@ -262,6 +268,10 @@ class EnforcementManager:
         self.cruisers: list[PatrolCruiser] = []
         self._spawn_timer = 2.0  # first unit appears quickly
         self._active_pursuit: PatrolCruiser | None = None
+        self._crime_mode = False
+        self._crime_wanted = False
+        self._chase_x = 0.0
+        self._chase_y = 0.0
 
     # ------------------------------------------------------------------
     # Public API
@@ -309,6 +319,113 @@ class EnforcementManager:
 
         return events
 
+    def start_crime_patrol(self) -> None:
+        """Switch the fleet to Free Roam crime patrols (no traffic tickets)."""
+        self.reset()
+        self._crime_mode = True
+        self._spawn_timer = _CRIME_FIRST_SPAWN
+
+    def update_crime(
+        self,
+        dt: float,
+        player_state: PlayerDriveState,
+        *,
+        wanted: bool,
+        chase_x: float,
+        chase_y: float,
+        wanted_level: int = 0,
+    ) -> list[EnforcementEvent]:
+        """Patrol in Free Roam; chase last-known / player pose while wanted."""
+        if dt <= 0.0:
+            return []
+        self._crime_mode = True
+        self._crime_wanted = wanted
+        self._chase_x = chase_x
+        self._chase_y = chase_y
+        events: list[EnforcementEvent] = []
+        chase_n, _foot_n, star_interval = response_for_stars(
+            wanted_level if wanted else 0
+        )
+        if wanted:
+            max_active = max(_CRIME_AMBIENT, chase_n)
+            interval = star_interval
+        else:
+            max_active = _CRIME_AMBIENT
+            interval = _CRIME_SPAWN_INTERVAL
+
+        self._recycle_distant(player_state)
+
+        if len(self.cruisers) < max_active:
+            if wanted:
+                self._spawn_timer = min(self._spawn_timer, 0.55)
+            self._spawn_timer -= dt
+            if self._spawn_timer <= 0.0:
+                if self._try_spawn(player_state):
+                    self._spawn_timer = interval
+                else:
+                    self._spawn_timer = min(4.0, interval * 0.35)
+        else:
+            self._spawn_timer = min(self._spawn_timer, interval)
+
+        self._trim_crime_fleet(max_active)
+
+        replan_budget = [0]
+        self._active_pursuit = None
+        chase_target = PlayerDriveState(
+            x=chase_x,
+            y=chase_y,
+            speed=player_state.speed,
+            heading=player_state.heading,
+            hit_solid=player_state.hit_solid,
+            on_arterial=player_state.on_arterial,
+        )
+        responders = self._crime_responders(chase_n if wanted else 0, chase_x, chase_y)
+        for cruiser in list(self.cruisers):
+            should_chase = wanted and cruiser in responders
+            if should_chase and cruiser.state != _STATE_PURSUIT:
+                self._begin_crime_pursuit(cruiser)
+            elif not should_chase and cruiser.state == _STATE_PURSUIT:
+                self._enter_cooldown(cruiser)
+            if cruiser.state == _STATE_PURSUIT:
+                self._active_pursuit = cruiser
+            events.extend(
+                self._update_cruiser_crime(
+                    cruiser, dt, chase_target, replan_budget
+                )
+            )
+        return events
+
+    def _crime_responders(
+        self, chase_n: int, chase_x: float, chase_y: float
+    ) -> list[PatrolCruiser]:
+        if chase_n <= 0 or not self.cruisers:
+            return []
+        ranked = sorted(
+            self.cruisers,
+            key=lambda c: math.hypot(
+                c.node.getX() - chase_x, c.node.getY() - chase_y
+            ),
+        )
+        return ranked[:chase_n]
+
+    def _trim_crime_fleet(self, max_active: int) -> None:
+        """Drop extras, preferring idle patrols over active pursuers."""
+        while len(self.cruisers) > max_active:
+            idle = [c for c in self.cruisers if c.state != _STATE_PURSUIT]
+            victim = idle[-1] if idle else self.cruisers[-1]
+            self._destroy_cruiser(victim)
+
+    def cop_positions(self) -> list[tuple[float, float]]:
+        return [(c.node.getX(), c.node.getY()) for c in self.cruisers]
+
+    def pursuing_nodes(self) -> list[NodePath]:
+        """Cruisers currently chasing a wanted Free Roam player."""
+        return [
+            cruiser.node
+            for cruiser in self.cruisers
+            if cruiser.state == _STATE_PURSUIT
+        ]
+
     def reset(self) -> None:
         """Clear the fleet (call on a fresh drive session)."""
         for cruiser in list(self.cruisers):
@@ -316,6 +433,8 @@ class EnforcementManager:
         self.cruisers.clear()
         self._spawn_timer = 2.0
         self._active_pursuit = None
+        self._crime_mode = False
+        self._crime_wanted = False
 
     @property
     def active_count(self) -> int:
@@ -342,6 +461,11 @@ class EnforcementManager:
         max_active, _ = _spawn_budget(
             total_earnings if total_earnings is not None else 0.0
         )
+        if self._crime_mode:
+            shown = 2
+            filled = min(shown, self.patrol_level)
+            stars = "★" * filled + "☆" * (shown - filled)
+            return f"PATROL: {stars}"
         # Show filled stars for live units, empty for remaining tier slots (cap 4 display).
         shown = 4
         filled = min(shown, self.patrol_level)
@@ -475,6 +599,79 @@ class EnforcementManager:
         events.extend(self._tick_patrol(cruiser, dt, player, replan_budget))
         self._sync_ring(cruiser)
         return events
+
+    def _begin_crime_pursuit(self, cruiser: PatrolCruiser) -> None:
+        cruiser.state = _STATE_PURSUIT
+        cruiser.violation = "crime"
+        cruiser.ticket_progress = 0.0
+        cruiser.escape_timer = 0.0
+        cruiser.station_timer = 0.0
+        cruiser.needs_replan = True
+        self._apply_lightbar(cruiser, mode="pursuit")
+
+    def _update_cruiser_crime(
+        self,
+        cruiser: PatrolCruiser,
+        dt: float,
+        chase_target: PlayerDriveState,
+        replan_budget: list[int],
+    ) -> list[EnforcementEvent]:
+        if cruiser.state == _STATE_COOLDOWN:
+            self._tick_cooldown(cruiser, dt, replan_budget)
+            self._sync_ring(cruiser)
+            return []
+        if cruiser.state == _STATE_PURSUIT:
+            self._tick_crime_pursuit(cruiser, dt, chase_target, replan_budget)
+            self._sync_ring(cruiser)
+            return []
+        self._tick_crime_patrol(cruiser, dt, replan_budget)
+        self._sync_ring(cruiser)
+        return []
+
+    def _tick_crime_patrol(
+        self,
+        cruiser: PatrolCruiser,
+        dt: float,
+        replan_budget: list[int],
+    ) -> None:
+        """Free Roam patrol: drive the graph, ignore traffic violations."""
+        self._apply_lightbar(cruiser, mode="patrol")
+        if cruiser.station_timer > 0.0:
+            cruiser.station_timer -= dt
+            cruiser.speed = max(0.0, cruiser.speed - _BRAKE * dt)
+            cruiser.speed_cmd = cruiser.speed
+            cruiser.yaw_rate = 0.0
+            if cruiser.station_timer <= 0.0:
+                cruiser.needs_replan = True
+        elif cruiser.needs_replan or len(cruiser.path) < 2:
+            self._try_replan(cruiser, replan_budget)
+            if not cruiser.needs_replan and len(cruiser.path) >= 2:
+                self._snap_to_path(cruiser)
+        else:
+            self._drive(cruiser, dt)
+
+    def _tick_crime_pursuit(
+        self,
+        cruiser: PatrolCruiser,
+        dt: float,
+        chase_target: PlayerDriveState,
+        replan_budget: list[int],
+    ) -> None:
+        """Chase the Free Roam suspect. Arrest is owned by CrimeWatch."""
+        cruiser.strobe_t += dt
+        self._apply_lightbar(cruiser, mode="pursuit", t=cruiser.strobe_t)
+        cruiser.replan_cooldown -= dt
+        if (
+            cruiser.needs_replan
+            or len(cruiser.path) < 2
+            or cruiser.replan_cooldown <= 0.0
+        ):
+            if replan_budget[0] < _REPLANS_PER_FRAME + 2:
+                self._assign_pursuit_route(cruiser, chase_target)
+                cruiser.replan_cooldown = _PURSUIT_REPLAN_INTERVAL
+                replan_budget[0] += 1
+        if len(cruiser.path) >= 2:
+            self._drive(cruiser, dt)
 
     def _try_replan(self, cruiser: PatrolCruiser, replan_budget: list[int]) -> None:
         if replan_budget[0] >= _REPLANS_PER_FRAME:

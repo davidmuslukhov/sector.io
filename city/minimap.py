@@ -88,6 +88,10 @@ class MiniMap:
         # Bright player arrow — only drawn by the minimap camera.
         self._pip = self._make_pip()
         self._pip.hide()
+        # Wanted-only cop blips, also minimap-camera exclusive.
+        self._cop_pips: list[NodePath] = []
+        self._cop_pip_root = self._base.render.attachNewNode("minimap-cop-pips")
+        self._cop_pip_root.hide(BitMask32.bit(0))
 
     def _apply_lens(
         self,
@@ -148,6 +152,22 @@ class MiniMap:
         root.hide(BitMask32.bit(0))
         return root
 
+    def _make_cop_pip(self) -> NodePath:
+        """Red/blue diamond marking a cop who is searching for the player."""
+        root = self._cop_pip_root.attachNewNode("minimap-cop-pip")
+        body = box_instance(root, 1.7, 1.7, 0.4)
+        body.setH(45.0)
+        body.setColor(0.15, 0.35, 1.0, 1.0)
+        core = box_instance(root, 0.7, 0.7, 0.42)
+        core.setH(45.0)
+        core.setColor(1.0, 0.18, 0.16, 1.0)
+        root.setLightOff(1)
+        root.setBin("fixed", 61)
+        root.setDepthTest(False)
+        root.setDepthWrite(False)
+        root.hide(BitMask32.bit(0))
+        return root
+
     @property
     def visible(self) -> bool:
         return self._visible
@@ -175,6 +195,7 @@ class MiniMap:
         self._pip.hide()
         if not self._pip.getParent().isEmpty():
             self._pip.detachNode()
+        self._hide_cop_pips()
 
     def set_full(self, full: bool) -> None:
         """Expand to a near-fullscreen whole-city map, or restore the corner inset."""
@@ -250,7 +271,12 @@ class MiniMap:
         cam = self._cam
         return cam.getX() + nx * half_w, cam.getY() + ny * half_h
 
-    def update(self, target: NodePath) -> None:
+    def update(
+        self,
+        target: NodePath,
+        *,
+        cop_nodes: list[NodePath] | None = None,
+    ) -> None:
         """Center the ortho view on ``target`` (corner) or the city (full)."""
         if not self._visible:
             return
@@ -267,7 +293,41 @@ class MiniMap:
             self._pip.setPos(0.0, 0.0, 1.6)
             self._pip.setHpr(0.0, 0.0, 0.0)
         # Keep the marker readable on the zoomed-out city map.
-        self._pip.setScale(6.0 if self._full else 1.0)
+        pip_scale = 6.0 if self._full else 1.0
+        self._pip.setScale(pip_scale)
+        # Corner inset is small, so searching-cop blips stay chunky there.
+        cop_scale = 7.2 if self._full else 4.8
+        self._sync_cop_pips(cop_nodes or [], cop_scale)
+
+    def _hide_cop_pips(self) -> None:
+        for pip in self._cop_pips:
+            if not pip.isEmpty():
+                pip.hide()
+                pip.hide(BitMask32.bit(0))
+
+    def _sync_cop_pips(self, cop_nodes: list[NodePath], pip_scale: float) -> None:
+        live = [node for node in cop_nodes if node is not None and not node.isEmpty()]
+        while len(self._cop_pips) < len(live):
+            self._cop_pips.append(self._make_cop_pip())
+        clock = getattr(self._base, "clock", None)
+        now = clock.getFrameTime() if clock is not None else 0.0
+        flash_on = int(now * 6.0) % 2 == 0
+        for i, pip in enumerate(self._cop_pips):
+            if i >= len(live):
+                pip.hide()
+                pip.hide(BitMask32.bit(0))
+                continue
+            node = live[i]
+            pos = node.getPos(self._base.render)
+            pip.setPos(pos.x, pos.y, pos.z + 3.2)
+            pip.setScale(pip_scale)
+            # Alternate the diamond so searching cops read as police lights.
+            if flash_on:
+                pip.setColorScale(1.0, 1.0, 1.0, 1.0)
+            else:
+                pip.setColorScale(0.55, 0.7, 1.35, 1.0)
+            pip.show()
+            pip.hide(BitMask32.bit(0))
 
     def destroy(self) -> None:
         self.hide()
@@ -281,3 +341,9 @@ class MiniMap:
             self._frame = None
         if not self._pip.isEmpty():
             self._pip.removeNode()
+        for pip in self._cop_pips:
+            if not pip.isEmpty():
+                pip.removeNode()
+        self._cop_pips.clear()
+        if not self._cop_pip_root.isEmpty():
+            self._cop_pip_root.removeNode()

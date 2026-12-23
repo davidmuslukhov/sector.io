@@ -169,6 +169,7 @@ class GunState:
     equipped: bool = False
     weapon_id: str = WEAPON_PISTOL
     bullets: list[_Bullet] = field(default_factory=list)
+    hit_pedestrian: bool = False
     _bullet_root: NodePath | None = field(default=None, repr=False)
     _ammo: dict[str, int] = field(default_factory=dict, repr=False)
     _reload_t: dict[str, float] = field(default_factory=dict, repr=False)
@@ -220,6 +221,7 @@ class GunState:
         """Full magazines, pistol selected, holstered, clear projectiles."""
         self.equipped = False
         self.weapon_id = WEAPON_PISTOL
+        self.hit_pedestrian = False
         self._reset_mags()
         self.clear_bullets()
 
@@ -271,6 +273,7 @@ class GunState:
     def update(self, dt: float, pedestrians: NpcPedestrians | None) -> float:
         """Advance reloads + bullets. Returns camera-shake strength from hits."""
         shake = 0.0
+        self.hit_pedestrian = False
         for wid, spec in WEAPONS.items():
             reload_t = self._reload_t[wid]
             if reload_t <= 0.0:
@@ -300,6 +303,7 @@ class GunState:
                 if hit_shake > 0.0:
                     shake = max(shake, hit_shake)
                     hit = True
+                    self.hit_pedestrian = True
 
             if hit or b.age >= b.life:
                 if b.node is not None and not b.node.isEmpty():
