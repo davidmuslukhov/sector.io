@@ -1,4 +1,4 @@
-"""On-foot Free Roam cops: sidewalk patrol, chase, and close-range arrest."""
+"""On-foot Free Roam cops: sidewalk patrol, chase, arrest, and return fire."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from panda3d.core import NodePath, Vec3
 
 from city.collision import CollisionWorld
 from city.gps import RoadGraph, find_path_astar
+from city.gun import make_pistol
+from city.mesh import box_instance
 from city.npc_traffic import _fillet_path, _offset_polyline
 from city.parked_cars import ParkedCar, resolve_against_parked
 from city.pedestrians import (
@@ -31,6 +33,20 @@ _MIN_SPAWN_DIST = 36.0
 _DESPAWN_DIST = 220.0
 _TURN_RATE = 240.0
 _ARREST_STOP_DIST = 1.15
+_DOWN_SECONDS = 8.0
+_DOWN_FRICTION = 4.5
+_SHOT_FLING = 6.5
+_SHOT_SHAKE = 0.4
+_VEHICLE_SHAKE = 0.5
+_FIRE_RANGE = 15.5
+_FIRE_DAMAGE = 9.0
+_FIRE_COOLDOWN = 1.18
+_FIRE_SPREAD_DEG = 3.0
+_BULLET_SPEED = 34.0
+_BULLET_LIFE = 0.55
+_BULLET_HIT_PAD = 0.16
+_MUZZLE_FORWARD = 0.55
+_BULLET_Z = 0.95
 
 # Navy uniform so they read as police next to civilian crowds.
 _SHIRT = (0.12, 0.18, 0.38)
@@ -52,6 +68,17 @@ def _angle_delta(from_deg: float, to_deg: float) -> float:
 
 
 @dataclass
+class _CopBullet:
+    node: NodePath
+    x: float
+    y: float
+    vx: float
+    vy: float
+    life: float
+    age: float = 0.0
+
+
+@dataclass
 class FootCop:
     node: NodePath
     speed: float = _PATROL_SPEED
@@ -64,6 +91,14 @@ class FootCop:
     needs_replan: bool = True
     pause_t: float = 0.0
     chasing: bool = False
+    downed: bool = False
+    down_t: float = 0.0
+    vx: float = 0.0
+    vy: float = 0.0
+    spin: float = 0.0
+    fire_cd: float = 0.0
+    pistol: NodePath | None = None
+    armed: bool = False
 
 
 class FootCopManager:
@@ -88,23 +123,29 @@ class FootCopManager:
         self._bounds = bounds
         self._rng = random.Random(seed)
         self._root = parent.attachNewNode("foot-cops")
+        self._bullet_root = parent.attachNewNode("foot-cop-bullets")
         self._graph = _grid_only_graph(graph)
         self._node_ids = list(self._graph.nodes.keys())
         self._count = max(0, count)
         self._max_count = max(self._count, max_count)
         self._chase_speed = _CHASE_SPEED
+        self._wanted_level = 0
         self.cops: list[FootCop] = []
+        self.bullets: list[_CopBullet] = []
         self._parked: list[ParkedCar] = []
         self._root.hide()
+        self._bullet_root.hide()
 
     def set_parked_cars(self, cars: list[ParkedCar]) -> None:
         self._parked = cars
 
     def show(self) -> None:
         self._root.show()
+        self._bullet_root.show()
 
     def hide(self) -> None:
         self._root.hide()
+        self._bullet_root.hide()
 
     def reset_session(self, player_x: float, player_y: float) -> None:
         """Rebuild the sidewalk fleet for a new Free Roam run."""
@@ -117,12 +158,24 @@ class FootCopManager:
         for cop in self.cops:
             cop.node.removeNode()
         self.cops.clear()
+        self.clear_bullets()
+
+    def clear_bullets(self) -> None:
+        for bullet in self.bullets:
+            if bullet.node is not None and not bullet.node.isEmpty():
+                bullet.node.removeNode()
+        self.bullets.clear()
 
     def cop_positions(self) -> list[tuple[float, float]]:
-        return [(c.node.getX(), c.node.getY()) for c in self.cops]
+        """Upright cops only — downed officers cannot see or arrest."""
+        return [
+            (c.node.getX(), c.node.getY())
+            for c in self.cops
+            if not c.downed
+        ]
 
     def pursuing_nodes(self) -> list[NodePath]:
-        return [cop.node for cop in self.cops if cop.chasing]
+        return [cop.node for cop in self.cops if cop.chasing and not cop.downed]
 
     def ensure_count(self, count: int, player_x: float, player_y: float) -> None:
         """Grow or shrink the sidewalk fleet toward ``count``."""
@@ -134,8 +187,10 @@ class FootCopManager:
             return
         # Drop idle / farthest extras first so nearby chasers stay in the fight.
         while len(self.cops) > target:
-            idle = [c for c in self.cops if not c.chasing]
-            pool = idle if idle else list(self.cops)
+            idle = [c for c in self.cops if not c.chasing and not c.downed]
+            pool = idle if idle else [c for c in self.cops if not c.downed]
+            if not pool:
+                pool = list(self.cops)
             victim = max(
                 pool,
                 key=lambda c: math.hypot(
@@ -156,53 +211,85 @@ class FootCopManager:
         player_y: float,
         chase_count: int = 0,
         wanted_level: int = 0,
-    ) -> None:
+        in_vehicle: bool = False,
+        airborne: bool = False,
+        player_radius: float = _COLLIDE_RADIUS,
+    ) -> float:
+        """Advance cops. Returns damage dealt to the player this tick."""
         if dt <= 0.0:
-            return
+            return 0.0
+        self._wanted_level = max(0, int(wanted_level))
         target = self._count
         if wanted:
             target = max(self._count, chase_count)
         self.ensure_count(target, player_x, player_y)
-        if not self.cops:
-            return
-        self._chase_speed = _CHASE_SPEED + 0.28 * max(0, wanted_level)
-        self._recycle_distant(player_x, player_y)
-        responders = self._responders(chase_count if wanted else 0, chase_x, chase_y)
-        replans = 0
-        for cop in self.cops:
-            if cop in responders:
-                self._tick_chase(cop, dt, chase_x, chase_y)
-                continue
-            if cop.chasing:
-                cop.chasing = False
-                cop.needs_replan = True
-                cop.path = []
-                cop.path_nodes = []
-            if cop.pause_t > 0.0:
-                cop.pause_t = max(0.0, cop.pause_t - dt)
-                update_walker_anim(
-                    cop.node,
-                    dt,
-                    moving=False,
-                    surface_z=self._surface_z,
-                )
-                continue
-            if cop.needs_replan or len(cop.path) < 2:
-                if replans < _REPLANS_PER_FRAME:
-                    self._assign_route(cop)
-                    replans += 1
-                update_walker_anim(
-                    cop.node,
-                    dt,
-                    moving=False,
-                    surface_z=self._surface_z,
-                )
-                continue
-            remaining = self._remaining_path(cop)
-            if remaining < _EXTEND_REMAINING and replans < _REPLANS_PER_FRAME:
-                if self._extend_route(cop):
-                    replans += 1
-            self._step_patrol(cop, dt)
+        damage = 0.0
+        if self.cops:
+            self._chase_speed = _CHASE_SPEED + 0.28 * max(0, wanted_level)
+            self._recycle_distant(player_x, player_y)
+            responders = self._responders(
+                chase_count if wanted else 0, chase_x, chase_y
+            )
+            replans = 0
+            for cop in self.cops:
+                if cop.downed:
+                    self._tick_downed(cop, dt)
+                    continue
+                cop.fire_cd = max(0.0, cop.fire_cd - dt)
+                if cop in responders:
+                    self._tick_chase(
+                        cop,
+                        dt,
+                        chase_x,
+                        chase_y,
+                        player_x=player_x,
+                        player_y=player_y,
+                        airborne=airborne,
+                    )
+                    continue
+                self._set_armed(cop, False)
+                if cop.chasing:
+                    cop.chasing = False
+                    cop.needs_replan = True
+                    cop.path = []
+                    cop.path_nodes = []
+                if cop.pause_t > 0.0:
+                    cop.pause_t = max(0.0, cop.pause_t - dt)
+                    update_walker_anim(
+                        cop.node,
+                        dt,
+                        moving=False,
+                        surface_z=self._surface_z,
+                    )
+                    continue
+                if cop.needs_replan or len(cop.path) < 2:
+                    if replans < _REPLANS_PER_FRAME:
+                        self._assign_route(cop)
+                        replans += 1
+                    update_walker_anim(
+                        cop.node,
+                        dt,
+                        moving=False,
+                        surface_z=self._surface_z,
+                    )
+                    continue
+                remaining = self._remaining_path(cop)
+                if remaining < _EXTEND_REMAINING and replans < _REPLANS_PER_FRAME:
+                    if self._extend_route(cop):
+                        replans += 1
+                self._step_patrol(cop, dt)
+        if not wanted:
+            self.clear_bullets()
+        else:
+            damage = self._update_bullets(
+                dt,
+                player_x,
+                player_y,
+                player_radius=player_radius,
+                airborne=airborne,
+            )
+        _ = in_vehicle
+        return damage
 
     def soft_push_player(
         self,
@@ -214,6 +301,8 @@ class FootCopManager:
     ) -> tuple[float, float]:
         other_r = _COLLIDE_RADIUS if cop_radius is None else cop_radius
         for cop in self.cops:
+            if cop.downed:
+                continue
             cx = cop.node.getX()
             cy = cop.node.getY()
             dx = x - cx
@@ -228,6 +317,264 @@ class FootCopManager:
             y += (dy / d) * overlap
         return x, y
 
+    def hit_by_shot(
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        *,
+        heading_deg: float,
+    ) -> float:
+        """Knock down upright cops hit by a player bullet. Returns shake."""
+        return self._hit_combat(
+            x,
+            y,
+            radius,
+            heading_deg=heading_deg,
+            fling=_SHOT_FLING,
+            shake=_SHOT_SHAKE,
+        )
+
+    def hit_by_melee(
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        *,
+        heading_deg: float,
+    ) -> float:
+        """Knock down upright cops hit by a punch. Returns shake."""
+        return self._hit_combat(
+            x,
+            y,
+            radius,
+            heading_deg=heading_deg,
+            fling=_SHOT_FLING * 0.75,
+            shake=_SHOT_SHAKE * 0.85,
+        )
+
+    def hit_by_vehicle(
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        *,
+        speed: float,
+        heading_deg: float,
+    ) -> float:
+        """Knock down cops overlapping a moving vehicle. Returns shake."""
+        shake = 0.0
+        hx, hy = _heading_xy(heading_deg)
+        impact = max(abs(speed), 2.0)
+        for cop in self.cops:
+            if cop.downed and cop.down_t > 0.35:
+                continue
+            cx = cop.node.getX()
+            cy = cop.node.getY()
+            dx = cx - x
+            dy = cy - y
+            d2 = dx * dx + dy * dy
+            min_dist = radius + _COLLIDE_RADIUS
+            if d2 >= min_dist * min_dist:
+                continue
+            self._knock_down(cop, hx, hy, impact, dx, dy, fling_override=None)
+            shake = max(shake, _VEHICLE_SHAKE * min(1.0, impact / 8.0))
+        return shake
+
+    def _hit_combat(
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        *,
+        heading_deg: float,
+        fling: float,
+        shake: float,
+    ) -> float:
+        amount = 0.0
+        hx, hy = _heading_xy(heading_deg)
+        for cop in self.cops:
+            if cop.downed:
+                continue
+            cx = cop.node.getX()
+            cy = cop.node.getY()
+            dx = cx - x
+            dy = cy - y
+            d2 = dx * dx + dy * dy
+            min_dist = radius + _COLLIDE_RADIUS
+            if d2 >= min_dist * min_dist:
+                continue
+            self._knock_down(cop, hx, hy, fling, dx, dy, fling_override=fling)
+            amount = max(amount, shake)
+        return amount
+
+    def _knock_down(
+        self,
+        cop: FootCop,
+        hx: float,
+        hy: float,
+        impact: float,
+        dx: float,
+        dy: float,
+        *,
+        fling_override: float | None,
+    ) -> None:
+        if fling_override is not None:
+            fling = fling_override
+        else:
+            fling = min(14.0, max(3.5, impact * 0.55))
+        rx, ry = dx, dy
+        rlen = math.hypot(rx, ry)
+        if rlen > 1e-4:
+            rx /= rlen
+            ry /= rlen
+        else:
+            rx, ry = -hy, hx
+        fx = hx * 0.75 + rx * 0.45
+        fy = hy * 0.75 + ry * 0.45
+        flen = math.hypot(fx, fy) or 1.0
+        fx /= flen
+        fy /= flen
+        cop.downed = True
+        cop.down_t = 0.0
+        cop.chasing = False
+        cop.pause_t = 0.0
+        cop.path = []
+        cop.path_nodes = []
+        cop.needs_replan = False
+        cop.vx = fx * fling
+        cop.vy = fy * fling
+        cop.spin = self._rng.uniform(-420.0, 420.0)
+        self._set_armed(cop, False)
+        cop.node.setP(90.0)
+        cop.node.setR(self._rng.uniform(-25.0, 25.0))
+        cop.node.setZ(self._surface_z + 0.12)
+        joints = cop.node.getPythonTag("anim_joints")
+        if joints:
+            for key in ("left_leg", "right_leg", "left_arm", "right_arm"):
+                joints[key].setP(self._rng.uniform(-20.0, 35.0))
+            if "torso" in joints:
+                joints["torso"].setP(0.0)
+
+    def _tick_downed(self, cop: FootCop, dt: float) -> None:
+        cop.down_t += dt
+        cop.node.setX(cop.node.getX() + cop.vx * dt)
+        cop.node.setY(cop.node.getY() + cop.vy * dt)
+        cop.node.setH(cop.node.getH() + cop.spin * dt)
+        damp = max(0.0, 1.0 - _DOWN_FRICTION * dt)
+        cop.vx *= damp
+        cop.vy *= damp
+        cop.spin *= damp
+        cop.node.setZ(self._surface_z + 0.12)
+        if cop.down_t < _DOWN_SECONDS:
+            return
+        self._stand_up(cop)
+
+    def _stand_up(self, cop: FootCop) -> None:
+        cop.downed = False
+        cop.vx = 0.0
+        cop.vy = 0.0
+        cop.spin = 0.0
+        cop.down_t = 0.0
+        cop.node.setP(0.0)
+        cop.node.setR(0.0)
+        cop.node.setZ(self._surface_z)
+        joints = cop.node.getPythonTag("anim_joints")
+        if joints:
+            for key in ("left_leg", "right_leg", "left_arm", "right_arm"):
+                joints[key].setP(0.0)
+            if "torso" in joints:
+                joints["torso"].setP(0.0)
+        cop.path_nodes = []
+        cop.path = []
+        cop.needs_replan = True
+        cop.chasing = False
+        cop.fire_cd = self._rng.uniform(0.2, 0.7)
+
+    def _set_armed(self, cop: FootCop, armed: bool) -> None:
+        cop.armed = armed
+        if cop.pistol is None or cop.pistol.isEmpty():
+            return
+        if armed:
+            cop.pistol.show()
+        else:
+            cop.pistol.hide()
+
+    def _pose_armed(self, cop: FootCop) -> None:
+        joints = cop.node.getPythonTag("anim_joints")
+        if not joints:
+            return
+        joints["right_arm"].setP(95.0)
+        joints["right_arm"].setR(-8.0)
+        joints["left_arm"].setP(48.0)
+        joints["left_arm"].setR(0.0)
+
+    def _try_fire(self, cop: FootCop, player_x: float, player_y: float) -> None:
+        if cop.fire_cd > 0.0 or cop.downed:
+            return
+        x = cop.node.getX()
+        y = cop.node.getY()
+        dx = player_x - x
+        dy = player_y - y
+        dist = math.hypot(dx, dy)
+        if dist > _FIRE_RANGE or dist < 0.4:
+            return
+        desired = math.degrees(math.atan2(-dx, dy))
+        if abs(_angle_delta(cop.heading, desired)) > 28.0:
+            return
+        spread = self._rng.uniform(-_FIRE_SPREAD_DEG, _FIRE_SPREAD_DEG)
+        shot_h = cop.heading + spread
+        fx, fy = _heading_xy(shot_h)
+        bx = x + fx * _MUZZLE_FORWARD
+        by = y + fy * _MUZZLE_FORWARD
+        node = box_instance(self._bullet_root, 0.05, 0.12, 0.05)
+        node.setColor(0.95, 0.82, 0.22, 1)
+        node.setPos(bx, by, self._surface_z + _BULLET_Z)
+        node.setH(shot_h)
+        self.bullets.append(
+            _CopBullet(
+                node=node,
+                x=bx,
+                y=by,
+                vx=fx * _BULLET_SPEED,
+                vy=fy * _BULLET_SPEED,
+                life=_BULLET_LIFE,
+            )
+        )
+        cooldown = max(0.52, _FIRE_COOLDOWN - 0.11 * max(0, self._wanted_level - 1))
+        cop.fire_cd = cooldown * self._rng.uniform(0.88, 1.12)
+
+    def _update_bullets(
+        self,
+        dt: float,
+        player_x: float,
+        player_y: float,
+        *,
+        player_radius: float,
+        airborne: bool,
+    ) -> float:
+        damage = 0.0
+        hit_r = player_radius + _BULLET_HIT_PAD
+        alive: list[_CopBullet] = []
+        for bullet in self.bullets:
+            bullet.age += dt
+            bullet.x += bullet.vx * dt
+            bullet.y += bullet.vy * dt
+            if bullet.node is not None and not bullet.node.isEmpty():
+                bullet.node.setPos(bullet.x, bullet.y, self._surface_z + _BULLET_Z)
+            hit = False
+            if not airborne:
+                if math.hypot(bullet.x - player_x, bullet.y - player_y) <= hit_r:
+                    hit = True
+                    damage += _FIRE_DAMAGE
+            if hit or bullet.age >= bullet.life:
+                if bullet.node is not None and not bullet.node.isEmpty():
+                    bullet.node.removeNode()
+                continue
+            alive.append(bullet)
+        self.bullets = alive
+        return damage
+
     # ------------------------------------------------------------------
     # Spawn / recycle
     # ------------------------------------------------------------------
@@ -241,12 +588,22 @@ class FootCopManager:
             pants=_PANTS,
             skin=self._rng.choice(_SKIN_TONES),
         )
+        joints = mesh.getPythonTag("anim_joints")
+        pistol = None
+        if joints and "right_arm" in joints:
+            pistol = make_pistol(joints["right_arm"])
+            pistol.setPos(0.02, 0.0, -0.42)
+            pistol.setH(0.0)
+            pistol.setP(-90.0)
+            pistol.setR(0.0)
         cop = FootCop(
             node=mesh,
             speed=_PATROL_SPEED * self._rng.uniform(0.92, 1.08),
             side=self._rng.choice((-self._sidewalk, self._sidewalk)),
             needs_replan=True,
             pause_t=self._rng.uniform(0.0, 1.2),
+            fire_cd=self._rng.uniform(0.15, 0.8),
+            pistol=pistol,
         )
         self._place_away_from(cop, player_x, player_y)
         self.cops.append(cop)
@@ -259,8 +616,9 @@ class FootCopManager:
     ) -> list[FootCop]:
         if chase_n <= 0 or not self.cops:
             return []
+        upright = [c for c in self.cops if not c.downed]
         ranked = sorted(
-            self.cops,
+            upright,
             key=lambda c: math.hypot(
                 c.node.getX() - chase_x, c.node.getY() - chase_y
             ),
@@ -297,7 +655,7 @@ class FootCopManager:
 
     def _recycle_distant(self, player_x: float, player_y: float) -> None:
         for cop in self.cops:
-            if cop.chasing:
+            if cop.chasing or cop.downed:
                 continue
             cx = cop.node.getX()
             cy = cop.node.getY()
@@ -314,7 +672,17 @@ class FootCopManager:
     # Chase / patrol movement
     # ------------------------------------------------------------------
 
-    def _tick_chase(self, cop: FootCop, dt: float, chase_x: float, chase_y: float) -> None:
+    def _tick_chase(
+        self,
+        cop: FootCop,
+        dt: float,
+        chase_x: float,
+        chase_y: float,
+        *,
+        player_x: float,
+        player_y: float,
+        airborne: bool,
+    ) -> None:
         cop.chasing = True
         cop.pause_t = 0.0
         x = cop.node.getX()
@@ -344,6 +712,10 @@ class FootCopManager:
             surface_z=self._surface_z,
             speed_scale=1.45,
         )
+        self._set_armed(cop, True)
+        self._pose_armed(cop)
+        if not airborne:
+            self._try_fire(cop, player_x, player_y)
 
     def _resolve_body(self, x: float, y: float) -> tuple[float, float]:
         if self._colliders is not None:

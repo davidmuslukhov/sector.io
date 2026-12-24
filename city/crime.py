@@ -25,12 +25,14 @@ _CRIME_LABELS = {
     "assault": "ASSAULT",
     "carjack": "VEHICLE THEFT",
     "loot": "ROBBERY",
+    "hitrun": "HIT AND RUN",
 }
 # Heat added by each crime. Stars = min(MAX_STARS, heat).
 _CRIME_HEAT = {
     "loot": 1,
     "carjack": 1,
     "assault": 2,
+    "hitrun": 2,
 }
 
 # Response size once the player is wanted. Ambient patrol stays smaller.

@@ -130,6 +130,8 @@ class PatrolCruiser:
     strobe_t: float = 0.0
     violation: str = ""
     pursuit_goal: str = ""
+    box_role: int = 0
+    ram_cd: float = 0.0
     detection_ring: NodePath | None = None
     lightbar_red: Material | None = None
     lightbar_blue: Material | None = None
@@ -380,8 +382,13 @@ class EnforcementManager:
             on_arterial=player_state.on_arterial,
         )
         responders = self._crime_responders(chase_n if wanted else 0, chase_x, chase_y)
+        for i, cruiser in enumerate(responders):
+            cruiser.box_role = i
         for cruiser in list(self.cruisers):
+            cruiser.ram_cd = max(0.0, cruiser.ram_cd - dt)
             should_chase = wanted and cruiser in responders
+            if not should_chase:
+                cruiser.box_role = 0
             if should_chase and cruiser.state != _STATE_PURSUIT:
                 self._begin_crime_pursuit(cruiser)
             elif not should_chase and cruiser.state == _STATE_PURSUIT:
@@ -394,6 +401,46 @@ class EnforcementManager:
                 )
             )
         return events
+
+    def collide_player(
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        *,
+        speed: float,
+        heading_deg: float,
+    ) -> tuple[float, float, float, bool]:
+        """Push the player out of cruisers. Returns ``(x, y, damage, hit)``."""
+        damage = 0.0
+        hit = False
+        hx, hy = _heading_xy(heading_deg)
+        for cruiser in self.cruisers:
+            cx = cruiser.node.getX()
+            cy = cruiser.node.getY()
+            dx = x - cx
+            dy = y - cy
+            d2 = dx * dx + dy * dy
+            min_dist = radius + _NPC_COLLIDE_RADIUS
+            if d2 >= min_dist * min_dist or d2 < 1e-8:
+                continue
+            d = math.sqrt(d2)
+            overlap = min_dist - d
+            nx = dx / d
+            ny = dy / d
+            x += nx * overlap
+            y += ny * overlap
+            hit = True
+            closing = abs(speed) + abs(cruiser.speed)
+            approaching = (hx * speed) * (-nx) + (hy * speed) * (-ny)
+            if cruiser.ram_cd <= 0.0 and (closing > 7.0 or approaching > 4.0):
+                ram = cruiser.state == _STATE_PURSUIT
+                scale = 1.15 if ram else 0.55
+                damage += min(32.0, max(0.0, (closing - 5.0) * scale))
+                cruiser.ram_cd = 0.8
+                if ram:
+                    cruiser.speed = max(4.0, cruiser.speed * 0.72)
+        return x, y, damage, hit
 
     def _crime_responders(
         self, chase_n: int, chase_x: float, chase_y: float
@@ -660,6 +707,14 @@ class EnforcementManager:
         """Chase the Free Roam suspect. Arrest is owned by CrimeWatch."""
         cruiser.strobe_t += dt
         self._apply_lightbar(cruiser, mode="pursuit", t=cruiser.strobe_t)
+        dist = math.hypot(
+            cruiser.node.getX() - chase_target.x,
+            cruiser.node.getY() - chase_target.y,
+        )
+        # Close-range lunge so pursuit cars ram or cut the suspect off.
+        if dist < 13.5:
+            self._ram_toward(cruiser, chase_target, dt)
+            return
         cruiser.replan_cooldown -= dt
         if (
             cruiser.needs_replan
@@ -672,6 +727,61 @@ class EnforcementManager:
                 replan_budget[0] += 1
         if len(cruiser.path) >= 2:
             self._drive(cruiser, dt)
+
+    def _ram_toward(
+        self,
+        cruiser: PatrolCruiser,
+        player: PlayerDriveState,
+        dt: float,
+    ) -> None:
+        """Leave the lane briefly and steer into the suspect."""
+        px = cruiser.node.getX()
+        py = cruiser.node.getY()
+        aim_x = player.x
+        aim_y = player.y
+        if cruiser.box_role > 0 and abs(player.speed) > 3.5:
+            hx, hy = _heading_xy(player.heading)
+            left_x, left_y = -hy, hx
+            ahead = 7.5 if cruiser.box_role == 1 else 4.0
+            side = 0.0
+            if cruiser.box_role == 2:
+                side = 3.4
+            elif cruiser.box_role >= 3:
+                side = -3.4
+            aim_x = player.x + hx * ahead + left_x * side
+            aim_y = player.y + hy * ahead + left_y * side
+        dx = aim_x - px
+        dy = aim_y - py
+        dist = math.hypot(dx, dy)
+        desired = (
+            math.degrees(math.atan2(-dx, dy)) if dist > 1e-4 else cruiser.heading
+        )
+        delta = _angle_delta(cruiser.heading, desired)
+        max_step = _MAX_STEER_RATE * 1.15 * dt
+        if abs(delta) <= max_step:
+            cruiser.heading = desired
+        else:
+            cruiser.heading = (cruiser.heading + math.copysign(max_step, delta)) % 360.0
+        hx, hy = _heading_xy(cruiser.heading)
+        cruiser.fwd_x, cruiser.fwd_y = hx, hy
+        target_speed = _PURSUIT_SPEED if dist > 2.4 else max(6.0, abs(player.speed) * 0.85)
+        if cruiser.speed < target_speed:
+            cruiser.speed = min(target_speed, cruiser.speed + _PURSUIT_ACCEL * 1.2 * dt)
+        else:
+            cruiser.speed = max(target_speed, cruiser.speed - _BRAKE * dt)
+        cruiser.speed_cmd = cruiser.speed
+        nx = px + hx * cruiser.speed * dt
+        ny = py + hy * cruiser.speed * dt
+        if self._colliders is not None:
+            nx, ny, hit_solid = self._colliders.resolve_circle(
+                nx, ny, _NPC_COLLIDE_RADIUS
+            )
+            if hit_solid:
+                cruiser.speed = min(cruiser.speed, max(_CORNER_SPEED_MIN, cruiser.speed * 0.7))
+                cruiser.needs_replan = True
+        cruiser.node.setPos(nx, ny, self._surface_z)
+        cruiser.node.setH(cruiser.heading)
+        cruiser.yaw_rate = 0.0
 
     def _try_replan(self, cruiser: PatrolCruiser, replan_budget: list[int]) -> None:
         if replan_budget[0] >= _REPLANS_PER_FRAME:
@@ -887,7 +997,23 @@ class EnforcementManager:
         Avoids the old nearest-node thrash (and random neighbor fan-out) that
         made pursuits look like off-road wandering.
         """
-        goal_id = self._pursuit_goal_node(player, cruiser.pursuit_goal)
+        if cruiser.box_role > 0 and abs(player.speed) > 3.0:
+            hx, hy = _heading_xy(player.heading)
+            left_x, left_y = -hy, hx
+            ahead = 18.0 if cruiser.box_role == 1 else 11.0
+            side = 0.0
+            if cruiser.box_role == 2:
+                side = 6.0
+            elif cruiser.box_role >= 3:
+                side = -6.0
+            predicted = Vec3(
+                player.x + hx * ahead + left_x * side,
+                player.y + hy * ahead + left_y * side,
+                self._surface_z,
+            )
+            goal_id = self._graph.nearest_node(predicted)
+        else:
+            goal_id = self._pursuit_goal_node(player, cruiser.pursuit_goal)
 
         # Keep the current road path when it still leads through the chase goal.
         if (

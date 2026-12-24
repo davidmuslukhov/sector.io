@@ -208,6 +208,9 @@ _PUNCH_DURATION = 0.36
 _PUNCH_HIT_AT = 0.22
 _PUNCH_REACH = 0.95
 _PUNCH_HIT_RADIUS = 0.45
+_PLAYER_MAX_HEALTH = 100.0
+_HEALTH_REGEN_DELAY = 4.0
+_HEALTH_REGEN_RATE = 8.0
 
 # Free Roam airplane (arcade flight).
 _PLANE_MAX_SPEED = 48.0
@@ -320,6 +323,9 @@ class CityApp(ShowBase):
         self._ped_air_z = 0.0
         self._jump_latched = False
         self._punch_t = 0.0
+        self._health = _PLAYER_MAX_HEALTH
+        self._health_hurt_t = 0.0
+        self._pending_waste = False
         self._plane: NodePath | None = None
         self._in_plane = False
         self._plane_alt = 0.0
@@ -408,6 +414,8 @@ class CityApp(ShowBase):
             self._fare_hud.hide()
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.hide()
+        if hasattr(self, "_health_hud"):
+            self._health_hud.hide()
         if hasattr(self, "_pursuit_hud"):
             self._pursuit_hud.hide()
         if hasattr(self, "_enforcement_flash"):
@@ -693,6 +701,8 @@ class CityApp(ShowBase):
             self._shift_hud.hide()
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.hide()
+        if hasattr(self, "_health_hud"):
+            self._health_hud.hide()
         if hasattr(self, "_pursuit_hud"):
             self._pursuit_hud.hide()
         if hasattr(self, "_enforcement_flash"):
@@ -722,6 +732,7 @@ class CityApp(ShowBase):
         self._holster_gun()
         self._gun.reset_session()
         self._cash = 0.0
+        self._reset_player_health()
         self._bonus_time = 0.0
         self._camera_shake = 0.0
         self._fare_phase = "idle"
@@ -767,6 +778,9 @@ class CityApp(ShowBase):
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.show()
             self._update_patrol_hud()
+        if hasattr(self, "_health_hud"):
+            self._health_hud.show()
+            self._update_health_hud()
         if hasattr(self, "_pursuit_hud"):
             self._pursuit_hud.hide()
         if hasattr(self, "_prompt_hud"):
@@ -823,6 +837,8 @@ class CityApp(ShowBase):
             self._gps_hud.hide()
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.hide()
+        if hasattr(self, "_health_hud"):
+            self._health_hud.hide()
         if hasattr(self, "_pursuit_hud"):
             self._pursuit_hud.hide()
         if hasattr(self, "_enforcement_flash"):
@@ -886,6 +902,8 @@ class CityApp(ShowBase):
             self._shift_hud.hide()
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.hide()
+        if hasattr(self, "_health_hud"):
+            self._health_hud.hide()
         if hasattr(self, "_pursuit_hud"):
             self._pursuit_hud.hide()
         if hasattr(self, "_prompt_hud"):
@@ -1634,6 +1652,18 @@ class CityApp(ShowBase):
         )
         self._patrol_hud_text = "PATROL LEVEL: ☆☆☆☆"
         self._patrol_hud.hide()
+        self._health_hud = OnscreenText(
+            text="HP  ██████████  100",
+            parent=self.a2dTopRight,
+            pos=(-0.04, -0.30),
+            scale=0.036,
+            fg=(0.12, 0.42, 0.16, 0.96),
+            shadow=(1.0, 1.0, 1.0, 0.5),
+            align=TextNode.ARight,
+            mayChange=True,
+        )
+        self._health_hud_text = "HP  ██████████  100"
+        self._health_hud.hide()
         self._pursuit_hud = OnscreenText(
             text="",
             parent=self.a2dBottomCenter,
@@ -2081,6 +2111,52 @@ class CityApp(ShowBase):
     def _update_score_hud(self) -> None:
         self._set_score_hud_text(f"Score  ${self._cash:.0f}")
 
+    def _reset_player_health(self) -> None:
+        self._health = _PLAYER_MAX_HEALTH
+        self._health_hurt_t = 0.0
+        self._update_health_hud()
+
+    def _update_health_hud(self) -> None:
+        if not hasattr(self, "_health_hud"):
+            return
+        frac = max(0.0, min(1.0, self._health / _PLAYER_MAX_HEALTH))
+        filled = max(0, min(10, int(round(frac * 10))))
+        bar = "█" * filled + "░" * (10 - filled)
+        text = f"HP  {bar}  {self._health:.0f}"
+        if text != self._health_hud_text:
+            self._health_hud_text = text
+            self._health_hud.setText(text)
+        if frac > 0.55:
+            self._health_hud.setFg((0.12, 0.42, 0.16, 0.96))
+        elif frac > 0.28:
+            self._health_hud.setFg((0.55, 0.38, 0.08, 0.96))
+        else:
+            self._health_hud.setFg((0.72, 0.12, 0.1, 0.96))
+
+    def _apply_player_damage(self, amount: float) -> None:
+        if not (self._playing and self._free_roam) or amount <= 0.0:
+            return
+        if self._health <= 0.0:
+            return
+        self._health = max(0.0, self._health - amount)
+        self._health_hurt_t = _HEALTH_REGEN_DELAY
+        self._camera_shake = max(self._camera_shake, min(0.45, 0.12 + amount * 0.012))
+        self._update_health_hud()
+        if self._health <= 0.0:
+            self._pending_waste = True
+
+    def _tick_player_health(self, dt: float) -> None:
+        if not (self._playing and self._free_roam) or dt <= 0.0:
+            return
+        if self._health_hurt_t > 0.0:
+            self._health_hurt_t = max(0.0, self._health_hurt_t - dt)
+            return
+        if self._health < _PLAYER_MAX_HEALTH:
+            self._health = min(
+                _PLAYER_MAX_HEALTH, self._health + _HEALTH_REGEN_RATE * dt
+            )
+            self._update_health_hud()
+
     def _update_fare_hud(self) -> None:
         phase = getattr(self, "_fare_phase", "idle")
         if phase == "pickup":
@@ -2452,6 +2528,14 @@ class CityApp(ShowBase):
 
     def _bust_player(self) -> None:
         """BUSTED: keep the high score, wipe run cash, respawn on foot."""
+        self._fail_free_roam("BUSTED")
+
+    def _waste_player(self) -> None:
+        """WASTED: same cash wipe / respawn as a bust."""
+        self._fail_free_roam("WASTED")
+
+    def _fail_free_roam(self, message: str) -> None:
+        """Wipe the run and put the player back on foot at the Free Roam spawn."""
         self._maybe_update_freeroam_high_score()
         self._cash = 0.0
         self._update_score_hud()
@@ -2467,6 +2551,10 @@ class CityApp(ShowBase):
         self._parachuting = False
         set_parachute_visible(self._player_ped, False)
         self._holster_gun()
+        if hasattr(self, "_gun"):
+            self._gun.clear_bullets()
+        if hasattr(self, "_foot_cops"):
+            self._foot_cops.clear_bullets()
         mid = self._arterial_center
         self._player_ped.setPos(mid + 2.0, mid + 2.0, self._road_surface_z)
         self._player_ped.setH(0.0)
@@ -2478,7 +2566,9 @@ class CityApp(ShowBase):
             self._crime.reset()
         if hasattr(self, "_enforcement"):
             self._enforcement._crime_wanted = False
-        self._flash_enforcement("BUSTED", duration=2.2)
+        self._pending_waste = False
+        self._reset_player_health()
+        self._flash_enforcement(message, duration=2.2)
 
     def _tick_free_roam_crime(self, dt: float) -> None:
         if not hasattr(self, "_crime"):
@@ -2507,7 +2597,13 @@ class CityApp(ShowBase):
                 wanted_level=stars,
             )
         if hasattr(self, "_foot_cops"):
-            self._foot_cops.update(
+            if in_vehicle and self._in_plane:
+                hit_radius = _PLANE_COLLIDE_RADIUS
+            elif in_vehicle:
+                hit_radius = _CAR_COLLIDE_RADIUS
+            else:
+                hit_radius = _PED_COLLIDE_RADIUS
+            shot_damage = self._foot_cops.update(
                 dt,
                 wanted=wanted,
                 chase_x=chase_x,
@@ -2516,7 +2612,12 @@ class CityApp(ShowBase):
                 player_y=py,
                 chase_count=foot_n,
                 wanted_level=stars,
+                in_vehicle=in_vehicle,
+                airborne=airborne,
+                player_radius=hit_radius,
             )
+            if shot_damage > 0.0:
+                self._apply_player_damage(shot_damage)
         foot_pos = (
             self._foot_cops.cop_positions() if hasattr(self, "_foot_cops") else []
         )
@@ -2544,8 +2645,10 @@ class CityApp(ShowBase):
         )
         if events:
             self._handle_crime_events(events)
+        self._tick_player_health(dt)
         self._update_patrol_hud()
         self._update_pursuit_hud()
+        self._update_health_hud()
 
     def _setup_clock_hud(self) -> None:
         self._clock_text = OnscreenText(
@@ -2816,6 +2919,29 @@ class CityApp(ShowBase):
             return self._driven_parked.node
         return self._player_car
 
+    def _collide_free_roam_cops(
+        self,
+        x: float,
+        y: float,
+        radius: float,
+        *,
+        speed: float,
+        heading_deg: float,
+    ) -> tuple[float, float, bool]:
+        """Push the Free Roam player out of police cruisers and apply ram damage."""
+        if not (self._playing and self._free_roam and hasattr(self, "_enforcement")):
+            return x, y, False
+        nx, ny, damage, hit = self._enforcement.collide_player(
+            x,
+            y,
+            radius,
+            speed=speed,
+            heading_deg=heading_deg,
+        )
+        if damage > 0.0:
+            self._apply_player_damage(damage)
+        return nx, ny, hit
+
     def _on_interact(self) -> None:
         if not (self._playing and self._free_roam):
             return
@@ -2923,23 +3049,37 @@ class CityApp(ShowBase):
         self._punch_t = _PUNCH_DURATION
 
     def _apply_punch_hit(self) -> None:
-        """Melee check in front of the player; knocks pedestrians down."""
-        if not hasattr(self, "_npc_pedestrians"):
-            return
+        """Melee check in front of the player; knocks pedestrians and cops down."""
         ped = self._player_ped
         heading = math.radians(ped.getH())
         fx = -math.sin(heading)
         fy = math.cos(heading)
         hx = ped.getX() + fx * _PUNCH_REACH
         hy = ped.getY() + fy * _PUNCH_REACH
-        shake = self._npc_pedestrians.hit_by_melee(
-            hx,
-            hy,
-            _PUNCH_HIT_RADIUS,
-            heading_deg=ped.getH(),
-        )
+        shake = 0.0
+        if hasattr(self, "_npc_pedestrians"):
+            shake = max(
+                shake,
+                self._npc_pedestrians.hit_by_melee(
+                    hx,
+                    hy,
+                    _PUNCH_HIT_RADIUS,
+                    heading_deg=ped.getH(),
+                ),
+            )
+        if hasattr(self, "_foot_cops"):
+            shake = max(
+                shake,
+                self._foot_cops.hit_by_melee(
+                    hx,
+                    hy,
+                    _PUNCH_HIT_RADIUS,
+                    heading_deg=ped.getH(),
+                ),
+            )
         if shake > 0.0:
             self._camera_shake = max(self._camera_shake, shake)
+            self._report_free_roam_crime("assault", ped.getX(), ped.getY())
 
     def _enter_vehicle(self, car: ParkedCar) -> None:
         self._holster_gun()
@@ -3248,20 +3388,31 @@ class CityApp(ShowBase):
         else:
             self._vehicle_tick(dt)
 
+        if self._pending_waste:
+            self._pending_waste = False
+            self._waste_player()
+
         if self._racing:
             self._tick_race(dt)
         elif self._free_roam:
             if hasattr(self, "_gun"):
-                shake = self._gun.update(dt, getattr(self, "_npc_pedestrians", None))
+                shake = self._gun.update(
+                    dt,
+                    getattr(self, "_npc_pedestrians", None),
+                    getattr(self, "_foot_cops", None),
+                )
                 if shake > 0.0:
                     self._camera_shake = max(self._camera_shake, shake)
-                if self._gun.hit_pedestrian:
+                if self._gun.hit_pedestrian or self._gun.hit_cop:
                     ped = self._player_ped
                     self._report_free_roam_crime("assault", ped.getX(), ped.getY())
                 if self._camera_shake > 0.0:
                     self._camera_shake = max(0.0, self._camera_shake - dt)
             self._loot.update(dt)
             self._tick_free_roam_crime(dt)
+            if self._pending_waste:
+                self._pending_waste = False
+                self._waste_player()
             self._update_freeroam_route(dt)
             if self._enforcement_flash_timer > 0.0:
                 self._enforcement_flash_timer -= dt
@@ -3555,6 +3706,13 @@ class CityApp(ShowBase):
             if hasattr(self, "_foot_cops"):
                 nx, ny = self._foot_cops.soft_push_player(x, y, _PED_COLLIDE_RADIUS)
                 x, y = nx, ny
+            x, y, _ = self._collide_free_roam_cops(
+                x,
+                y,
+                _PED_COLLIDE_RADIUS,
+                speed=_SPRINT_SPEED if sprinting else _WALK_SPEED,
+                heading_deg=ped.getH(),
+            )
             x = max(x_lo, min(x_hi, x))
             y = max(y_lo, min(y_hi, y))
             ped.setX(x)
@@ -3729,6 +3887,17 @@ class CityApp(ShowBase):
                 x, y = nx, ny
                 x = max(x_lo, min(x_hi, x))
                 y = max(y_lo, min(y_hi, y))
+            x, y, cop_hit = self._collide_free_roam_cops(
+                x,
+                y,
+                radius,
+                speed=self._car_speed,
+                heading_deg=vehicle.getH(),
+            )
+            if cop_hit:
+                contact_hit = True
+                x = max(x_lo, min(x_hi, x))
+                y = max(y_lo, min(y_hi, y))
         hit_solid = hit_world or hit_barrier or contact_hit
         if hit_world:
             self._car_speed *= _RACE_WORLD_HIT_DAMP if racing else 0.35
@@ -3750,6 +3919,19 @@ class CityApp(ShowBase):
             )
             if shake > 0.0:
                 self._camera_shake = max(self._camera_shake, shake)
+                if self._free_roam:
+                    self._report_free_roam_crime("hitrun", x, y)
+        if not racing and self._free_roam and hasattr(self, "_foot_cops"):
+            cop_shake = self._foot_cops.hit_by_vehicle(
+                x,
+                y,
+                radius,
+                speed=self._car_speed,
+                heading_deg=vehicle.getH(),
+            )
+            if cop_shake > 0.0:
+                self._camera_shake = max(self._camera_shake, cop_shake)
+                self._report_free_roam_crime("assault", x, y)
         if self._driven_parked is not None:
             self._driven_parked.sync_from_node()
 
@@ -3907,6 +4089,15 @@ class CityApp(ShowBase):
             if abs(nx - x) > 1e-5 or abs(ny - y) > 1e-5:
                 hit_solid = True
                 x, y = nx, ny
+            x, y, cop_hit = self._collide_free_roam_cops(
+                x,
+                y,
+                _PLANE_COLLIDE_RADIUS,
+                speed=self._car_speed,
+                heading_deg=plane.getH(),
+            )
+            if cop_hit:
+                hit_solid = True
             if hit_solid:
                 self._car_speed *= 0.4
 
@@ -3923,6 +4114,18 @@ class CityApp(ShowBase):
             )
             if shake > 0.0:
                 self._camera_shake = max(self._camera_shake, shake)
+                self._report_free_roam_crime("hitrun", x, y)
+            if hasattr(self, "_foot_cops"):
+                cop_shake = self._foot_cops.hit_by_vehicle(
+                    x,
+                    y,
+                    _PLANE_COLLIDE_RADIUS,
+                    speed=self._car_speed,
+                    heading_deg=plane.getH(),
+                )
+                if cop_shake > 0.0:
+                    self._camera_shake = max(self._camera_shake, cop_shake)
+                    self._report_free_roam_crime("assault", x, y)
         plane.setP(self._plane_pitch)
         # Mild bank from yaw input while airborne.
         bank = 0.0

@@ -170,6 +170,7 @@ class GunState:
     weapon_id: str = WEAPON_PISTOL
     bullets: list[_Bullet] = field(default_factory=list)
     hit_pedestrian: bool = False
+    hit_cop: bool = False
     _bullet_root: NodePath | None = field(default=None, repr=False)
     _ammo: dict[str, int] = field(default_factory=dict, repr=False)
     _reload_t: dict[str, float] = field(default_factory=dict, repr=False)
@@ -222,6 +223,7 @@ class GunState:
         self.equipped = False
         self.weapon_id = WEAPON_PISTOL
         self.hit_pedestrian = False
+        self.hit_cop = False
         self._reset_mags()
         self.clear_bullets()
 
@@ -270,10 +272,16 @@ class GunState:
             self._reload_t[self.weapon_id] = _RELOAD_S
         return True
 
-    def update(self, dt: float, pedestrians: NpcPedestrians | None) -> float:
+    def update(
+        self,
+        dt: float,
+        pedestrians: NpcPedestrians | None,
+        foot_cops=None,
+    ) -> float:
         """Advance reloads + bullets. Returns camera-shake strength from hits."""
         shake = 0.0
         self.hit_pedestrian = False
+        self.hit_cop = False
         for wid, spec in WEAPONS.items():
             reload_t = self._reload_t[wid]
             if reload_t <= 0.0:
@@ -292,8 +300,19 @@ class GunState:
                 b.node.setPos(b.x, b.y, self.surface_z + _BULLET_Z)
 
             hit = False
+            heading = math.degrees(math.atan2(-b.vx, b.vy))
+            if foot_cops is not None:
+                cop_shake = foot_cops.hit_by_shot(
+                    b.x,
+                    b.y,
+                    b.hit_radius,
+                    heading_deg=heading,
+                )
+                if cop_shake > 0.0:
+                    shake = max(shake, cop_shake)
+                    hit = True
+                    self.hit_cop = True
             if pedestrians is not None:
-                heading = math.degrees(math.atan2(-b.vx, b.vy))
                 hit_shake = pedestrians.hit_by_shot(
                     b.x,
                     b.y,
