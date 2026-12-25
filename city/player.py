@@ -6,7 +6,14 @@ import math
 
 from panda3d.core import Material, NodePath
 
-from city.gun import WEAPON_PISTOL, WEAPON_SHOTGUN, make_pistol, make_shotgun
+from city.gun import (
+    WEAPON_PISTOL,
+    WEAPON_SHOTGUN,
+    WEAPON_SNIPER,
+    make_pistol,
+    make_shotgun,
+    make_sniper,
+)
 from city.mesh import box_instance, cylinder_instance
 
 # Walk / sprint limb swing (degrees) and cadence.
@@ -92,6 +99,11 @@ def make_player_pedestrian(parent: NodePath) -> NodePath:
     shotgun.setH(0.0)
     shotgun.setP(-90.0)
     shotgun.setR(0.0)
+    sniper = make_sniper(joints["right_arm"])
+    sniper.setPos(0.02, 0.0, -0.42)
+    sniper.setH(0.0)
+    sniper.setP(-90.0)
+    sniper.setR(0.0)
 
     # Head
     head = cylinder_instance(root, 0.12, 0.22, segments=10)
@@ -122,6 +134,7 @@ def make_player_pedestrian(parent: NodePath) -> NodePath:
     root.setPythonTag("parachute", chute)
     root.setPythonTag("pistol", pistol)
     root.setPythonTag("shotgun", shotgun)
+    root.setPythonTag("sniper", sniper)
     root.setPythonTag("anim_phase", 0.0)
     root.setPythonTag("anim_base_z", 0.0)
     return root
@@ -142,6 +155,7 @@ def set_weapon_visible(root: NodePath, weapon_id: str | None) -> None:
     """Show the selected Free Roam gun; hide the rest when holstered."""
     pistol = root.getPythonTag("pistol")
     shotgun = root.getPythonTag("shotgun")
+    sniper = root.getPythonTag("sniper")
     if pistol is not None and not pistol.isEmpty():
         if weapon_id == WEAPON_PISTOL:
             pistol.show()
@@ -152,6 +166,11 @@ def set_weapon_visible(root: NodePath, weapon_id: str | None) -> None:
             shotgun.show()
         else:
             shotgun.hide()
+    if sniper is not None and not sniper.isEmpty():
+        if weapon_id == WEAPON_SNIPER:
+            sniper.show()
+        else:
+            sniper.hide()
 
 
 def reset_player_anim(root: NodePath, *, surface_z: float | None = None) -> None:

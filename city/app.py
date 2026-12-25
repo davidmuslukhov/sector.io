@@ -10,12 +10,16 @@ from pathlib import Path
 from panda3d.core import (
     AmbientLight,
     BitMask32,
+    CardMaker,
     DirectionalLight,
     Filename,
     Fog,
     ModifierButtons,
     NodePath,
+    PNMImage,
     TextNode,
+    Texture,
+    TransparencyAttrib,
     Vec3,
 )
 from direct.gui.DirectGui import DirectButton, DirectFrame, DirectLabel
@@ -250,6 +254,14 @@ _CHASE_PARA_PITCH = 42.0
 _CHASE_PARA_PITCH_MIN = 8.0
 _CHASE_PARA_PITCH_MAX = 85.0
 _CHASE_PARA_DIST_MAX = 28.0
+# Sniper scope: first-person zoom with mouse-look.
+_SCOPE_FOV_DEFAULT = 12.0
+_SCOPE_FOV_MIN = 7.0
+_SCOPE_FOV_MAX = 20.0
+_SCOPE_PITCH_MIN = -22.0
+_SCOPE_PITCH_MAX = 28.0
+_SCOPE_EYE_Z = 1.18
+_SCOPE_EYE_FORWARD = 0.14
 
 # Bird's-eye map view.
 _MAP_HEIGHT = 280.0
@@ -281,6 +293,26 @@ _SUBURB_WINDOW_RGB = (0.22, 0.32, 0.4)
 _HEADLIGHT_EMIT_DAY = (0.35, 0.35, 0.28)
 _HEADLIGHT_EMIT_NIGHT = (0.95, 0.95, 0.72)
 _WINDOW_EMIT_NIGHT = (0.55, 0.42, 0.18)
+
+
+def _make_scope_mask_texture(size: int = 256) -> Texture:
+    """Black vignette with a circular transparent window for the sniper scope."""
+    img = PNMImage(size, size, 4)
+    cx = (size - 1) * 0.5
+    radius = size * 0.38
+    feather = 7.0
+    for y in range(size):
+        for x in range(size):
+            dist = math.hypot(x - cx, y - cx)
+            if dist <= radius:
+                img.setXelA(x, y, 0.0, 0.0, 0.0, 0.0)
+            elif dist < radius + feather:
+                img.setXelA(x, y, 0.0, 0.0, 0.0, (dist - radius) / feather)
+            else:
+                img.setXelA(x, y, 0.0, 0.0, 0.0, 1.0)
+    tex = Texture("sniper-scope-mask")
+    tex.load(img)
+    return tex
 
 
 class CityApp(ShowBase):
@@ -323,6 +355,13 @@ class CityApp(ShowBase):
         self._ped_air_z = 0.0
         self._jump_latched = False
         self._punch_t = 0.0
+        self._scoped = False
+        self._scope_fov = _SCOPE_FOV_DEFAULT
+        self._scope_pitch = 0.0
+        self._scope_saved_distance = _CHASE_PED_DISTANCE
+        self._scope_saved_pitch = _CHASE_PED_PITCH
+        self._scope_saved_yaw = 0.0
+        self._minimap_hidden_for_scope = False
         self._health = _PLAYER_MAX_HEALTH
         self._health_hurt_t = 0.0
         self._pending_waste = False
@@ -393,6 +432,7 @@ class CityApp(ShowBase):
         self._setup_minimap()
         self._setup_fps_counter()
         self._setup_clock_hud()
+        self._raise_hud_above_scope()
         self._camera_shake = 0.0
         self._world.hide()
         if screenshot:
@@ -1693,7 +1733,7 @@ class CityApp(ShowBase):
             text="",
             parent=self.a2dBottomCenter,
             pos=(0.0, 0.08),
-            scale=0.048,
+            scale=0.042,
             fg=(0.95, 0.95, 0.92, 0.98),
             shadow=(0.0, 0.0, 0.0, 0.55),
             align=TextNode.ACenter,
@@ -1737,6 +1777,7 @@ class CityApp(ShowBase):
             mayChange=False,
         )
         self._crosshair.hide()
+        self._setup_sniper_scope()
         self._receipt_root = None
 
     def _on_taxi_r(self) -> None:
@@ -2736,6 +2777,8 @@ class CityApp(ShowBase):
     def _setup_camera(self) -> None:
         self.camLens.setFar(_CAMERA_FAR)
         self.camLens.setNear(0.05)
+        self._default_hfov = float(self.camLens.getFov()[0])
+        self._scope_restore_hfov = self._default_hfov
         # Orbit chase: distance + pitch + yaw offset (drag / wheel).
         self._chase_distance = _CHASE_CAR_DISTANCE
         self._chase_pitch = _CHASE_CAR_PITCH
@@ -2831,6 +2874,8 @@ class CityApp(ShowBase):
             self.accept("E", self._on_interact)
             self.accept("q", self._toggle_gun)
             self.accept("Q", self._toggle_gun)
+            self.accept("z", self._toggle_scope)
+            self.accept("Z", self._toggle_scope)
             for slot in WEAPON_SLOTS:
                 self.accept(slot, self._select_gun_slot, [slot])
             self.accept("mouse3", self._on_rmb)
@@ -2866,6 +2911,8 @@ class CityApp(ShowBase):
         self.ignore("E")
         self.ignore("q")
         self.ignore("Q")
+        self.ignore("z")
+        self.ignore("Z")
         for slot in WEAPON_SLOTS:
             self.ignore(slot)
         self.ignore("mouse3")
@@ -2879,6 +2926,8 @@ class CityApp(ShowBase):
 
     def _toggle_full_minimap(self) -> None:
         if not self._playing:
+            return
+        if self._scoped:
             return
         self._minimap.toggle_full()
         self._minimap.update(self._camera_target())
@@ -2981,6 +3030,7 @@ class CityApp(ShowBase):
         """Force-unequip the Free Roam gun (vehicle enter / session end)."""
         if hasattr(self, "_gun"):
             self._gun.equipped = False
+        self._set_scoped(False)
         self._sync_weapon_visual()
 
     def _toggle_gun(self) -> None:
@@ -2993,6 +3043,9 @@ class CityApp(ShowBase):
         if self._gun.equipped:
             self._punch_t = 0.0
         self._sync_weapon_visual()
+        self._sync_sniper_scope()
+        if self._gun.equipped and self._gun.has_scope:
+            self._set_scoped(True)
         self._update_prompt_hud()
 
     def _select_gun_slot(self, slot: str) -> None:
@@ -3009,6 +3062,9 @@ class CityApp(ShowBase):
         self._gun.equipped = True
         self._punch_t = 0.0
         self._sync_weapon_visual()
+        self._sync_sniper_scope()
+        if self._gun.has_scope:
+            self._set_scoped(True)
         self._update_prompt_hud()
 
     def _update_crosshair(self) -> None:
@@ -3022,11 +3078,174 @@ class CityApp(ShowBase):
             and not self._parachuting
             and getattr(self, "_gun", None) is not None
             and self._gun.equipped
+            and not self._scoped
         )
         if show:
             self._crosshair.show()
         else:
             self._crosshair.hide()
+
+    def _setup_sniper_scope(self) -> None:
+        """Fullscreen circular mask + reticle shown while looking through the sniper."""
+        # Cards must live directly on aspect2d; a nested NodePath does not draw in 2D.
+        self._scope_nodes: list[NodePath] = []
+
+        def _scope_card(
+            name: str,
+            frame: tuple[float, float, float, float],
+            *,
+            color: tuple[float, float, float, float],
+            y: float,
+        ) -> NodePath:
+            maker = CardMaker(name)
+            maker.setFrame(*frame)
+            node = self.aspect2d.attachNewNode(maker.generate())
+            node.setColor(*color)
+            node.setTransparency(TransparencyAttrib.MAlpha)
+            node.setDepthTest(False)
+            node.setDepthWrite(False)
+            node.setY(y)
+            node.setBin("fixed", 50)
+            node.hide()
+            self._scope_nodes.append(node)
+            return node
+
+        mask_np = _scope_card(
+            "sniper-scope-mask",
+            (-1.15, 1.15, -1.15, 1.15),
+            color=(1.0, 1.0, 1.0, 1.0),
+            y=0.2,
+        )
+        mask_np.setTexture(_make_scope_mask_texture(), 1)
+
+        reticle = (0.05, 0.05, 0.06, 0.92)
+        gap = 0.035
+        arm = 0.38
+        thick = 0.0045
+        for i, frame in enumerate(
+            (
+                (-arm, -gap, -thick, thick),
+                (gap, arm, -thick, thick),
+                (-thick, thick, -arm, -gap),
+                (-thick, thick, gap, arm),
+            )
+        ):
+            _scope_card(f"sniper-reticle-{i}", frame, color=reticle, y=0.0)
+        for i, offset in enumerate((-0.18, -0.09, 0.09, 0.18)):
+            _scope_card(
+                f"sniper-mildot-{i}",
+                (-0.012, 0.012, offset - 0.004, offset + 0.004),
+                color=reticle,
+                y=0.0,
+            )
+
+    def _set_scope_overlay_visible(self, visible: bool) -> None:
+        if not hasattr(self, "_scope_nodes"):
+            return
+        for node in self._scope_nodes:
+            if visible:
+                node.show()
+            else:
+                node.hide()
+        if visible:
+            self._raise_hud_above_scope()
+
+    def _raise_hud_above_scope(self) -> None:
+        """Keep gameplay HUD readable on top of the sniper vignette."""
+        for name in (
+            "_prompt_hud",
+            "_score_hud",
+            "_gps_hud",
+            "_patrol_hud",
+            "_health_hud",
+            "_pursuit_hud",
+            "_enforcement_flash",
+            "_clock_text",
+            "_weather_text",
+            "_fps_text",
+            "_crosshair",
+        ):
+            hud = getattr(self, name, None)
+            if hud is None:
+                continue
+            hud.setBin("fixed", 90)
+
+    def _can_use_scope(self) -> bool:
+        return bool(
+            self._playing
+            and self._free_roam
+            and not self._in_vehicle
+            and not self._parachuting
+            and getattr(self, "_gun", None) is not None
+            and self._gun.equipped
+            and self._gun.has_scope
+        )
+
+    def _sync_sniper_scope(self) -> None:
+        """Drop the scope when the sniper is no longer drawn on foot."""
+        if not self._can_use_scope():
+            self._set_scoped(False)
+
+    def _toggle_scope(self) -> None:
+        """Z: look through / leave the sniper scope."""
+        if not self._can_use_scope():
+            return
+        self._set_scoped(not self._scoped)
+        self._update_prompt_hud()
+
+    def _set_scoped(self, scoped: bool) -> None:
+        """Enter or leave first-person sniper zoom."""
+        scoped = bool(scoped) and self._can_use_scope()
+        if scoped == self._scoped:
+            if scoped:
+                self._set_scope_overlay_visible(True)
+            return
+        if scoped:
+            self._scope_saved_distance = self._chase_distance
+            self._scope_saved_pitch = self._chase_pitch
+            self._scope_saved_yaw = self._chase_yaw_offset
+            self._scope_pitch = 0.0
+            self._scope_fov = _SCOPE_FOV_DEFAULT
+            self._chase_yaw_offset = 0.0
+            self._scoped = True
+            if hasattr(self, "camLens"):
+                # Remember the live horizontal FOV; window resizes change it.
+                self._scope_restore_hfov = float(self.camLens.getFov()[0])
+                # Single-arg setFov keeps the current aspect ratio.
+                self.camLens.setFov(self._scope_fov)
+            if hasattr(self, "_player_ped"):
+                self._player_ped.hide()
+            if hasattr(self, "_minimap") and self._minimap.visible:
+                self._minimap.hide()
+                self._minimap_hidden_for_scope = True
+            self._set_scope_overlay_visible(True)
+        else:
+            self._scoped = False
+            if hasattr(self, "camLens"):
+                # Restore horizontal FOV only so a wide window stays wide.
+                restore = getattr(self, "_scope_restore_hfov", None)
+                if restore is None:
+                    restore = getattr(self, "_default_hfov", 40.0)
+                self.camLens.setFov(float(restore))
+            self._set_scope_overlay_visible(False)
+            if (
+                self._playing
+                and self._free_roam
+                and not self._in_vehicle
+                and not self._parachuting
+                and hasattr(self, "_player_ped")
+            ):
+                self._player_ped.show()
+            if self._minimap_hidden_for_scope and hasattr(self, "_minimap"):
+                if self._playing and self._free_roam:
+                    self._minimap.show()
+                self._minimap_hidden_for_scope = False
+            self._chase_distance = self._scope_saved_distance
+            self._chase_pitch = self._scope_saved_pitch
+            self._chase_yaw_offset = self._scope_saved_yaw
+        self._update_crosshair()
+        if self._playing:
+            self._update_camera()
 
     def _on_rmb(self) -> None:
         """RMB: fire when armed, otherwise throw a punch (on foot only)."""
@@ -3036,7 +3255,10 @@ class CityApp(ShowBase):
             return
         if self._gun.equipped:
             ped = self._player_ped
-            if self._gun.try_fire(ped.getX(), ped.getY(), ped.getH()):
+            heading = ped.getH()
+            if self._scoped:
+                heading += self._chase_yaw_offset
+            if self._gun.try_fire(ped.getX(), ped.getY(), heading):
                 self._camera_shake = max(self._camera_shake, self._gun.fire_shake)
                 self._update_prompt_hud()
             return
@@ -3275,17 +3497,28 @@ class CityApp(ShowBase):
             self._set_prompt_hud_text("E  Loot Building")
             return
         if self._gun.equipped:
+            ammo = f"{self._gun.weapon_name} {self._gun.ammo}/{self._gun.mag_size}"
             if self._gun.reloading:
+                extra = " · Z Scope" if self._gun.has_scope and not self._scoped else ""
                 self._set_prompt_hud_text(
-                    f"Reloading… · {self._gun.weapon_name} · Q Holster"
+                    f"Reloading… · {self._gun.weapon_name}{extra} · Q Holster"
+                )
+            elif self._scoped:
+                self._set_prompt_hud_text(
+                    f"RMB Fire · Z Unscope · Wheel Zoom · Q Holster · {ammo}"
+                )
+            elif self._gun.has_scope:
+                self._set_prompt_hud_text(
+                    f"RMB Fire · Z Scope · Q Holster · {ammo}"
                 )
             else:
                 self._set_prompt_hud_text(
-                    f"RMB Fire · Q Holster · {self._gun.weapon_name} "
-                    f"{self._gun.ammo}/{self._gun.mag_size}"
+                    f"RMB Fire · Q Holster · {ammo}"
                 )
             return
-        self._set_prompt_hud_text("1 Pistol · 2 Shotgun · Q Equip · RMB Punch")
+        self._set_prompt_hud_text(
+            "1 Pistol  2 Shotgun  3 Sniper  Q Equip  RMB Punch"
+        )
 
     def _highway_centerline_dist(self, x: float, y: float) -> float:
         """Distance to the rounded-rect highway centerline."""
@@ -4135,6 +4368,9 @@ class CityApp(ShowBase):
         self._update_prompt_hud()
 
     def _update_camera(self) -> None:
+        if self._scoped and self._can_use_scope():
+            self._update_scope_camera()
+            return
         target = self._camera_target()
         pos = target.getPos(self.render)
         # Parachute: yaw is world-absolute free-look. Otherwise chase behind body.
@@ -4173,8 +4409,38 @@ class CityApp(ShowBase):
         look_y = pos.y + math.cos(heading) * look_ahead
         self.camera.lookAt(look_x, look_y, pos.z + look_z)
 
+    def _update_scope_camera(self) -> None:
+        """First-person look down the sniper, zoomed by the scope FOV."""
+        ped = self._player_ped
+        pos = ped.getPos(self.render)
+        heading = math.radians(ped.getH() + self._chase_yaw_offset)
+        pitch = math.radians(self._scope_pitch)
+        fwd = _SCOPE_EYE_FORWARD * _WORLD_SCALE
+        cx = pos.x - math.sin(heading) * fwd
+        cy = pos.y + math.cos(heading) * fwd
+        cz = pos.z + _SCOPE_EYE_Z * _WORLD_SCALE
+        shake = getattr(self, "_camera_shake", 0.0)
+        if shake > 0.0:
+            amp = shake * 0.22
+            cx += (random.random() - 0.5) * amp
+            cy += (random.random() - 0.5) * amp
+            cz += (random.random() - 0.5) * amp * 0.4
+        self.camera.setPos(cx, cy, cz)
+        look_dist = 28.0
+        look_x = cx - math.sin(heading) * look_dist * math.cos(pitch)
+        look_y = cy + math.cos(heading) * look_dist * math.cos(pitch)
+        look_z = cz + look_dist * math.sin(pitch)
+        self.camera.lookAt(look_x, look_y, look_z)
+
     def _zoom(self, factor: float) -> None:
         if not self._playing:
+            return
+        if self._scoped:
+            self._scope_fov = min(
+                _SCOPE_FOV_MAX,
+                max(_SCOPE_FOV_MIN, self._scope_fov * factor),
+            )
+            self.camLens.setFov(self._scope_fov)
             return
         # Don't pull the chase cam while the cursor is on the Free Roam map.
         if (
@@ -4231,17 +4497,25 @@ class CityApp(ShowBase):
             if self._drag_moved and not self._map_picking:
                 dx = x - self.last_x
                 dy = y - self.last_y
-                self._chase_yaw_offset -= dx * 120.0
-                pitch_min = (
-                    _CHASE_PARA_PITCH_MIN if self._parachuting else _CHASE_PITCH_MIN
-                )
-                pitch_max = (
-                    _CHASE_PARA_PITCH_MAX if self._parachuting else _CHASE_PITCH_MAX
-                )
-                self._chase_pitch = max(
-                    pitch_min,
-                    min(pitch_max, self._chase_pitch + dy * 55.0),
-                )
+                if self._scoped:
+                    # Slower look while magnified; mouse-up looks up.
+                    self._chase_yaw_offset -= dx * 55.0
+                    self._scope_pitch = max(
+                        _SCOPE_PITCH_MIN,
+                        min(_SCOPE_PITCH_MAX, self._scope_pitch + dy * 32.0),
+                    )
+                else:
+                    self._chase_yaw_offset -= dx * 120.0
+                    pitch_min = (
+                        _CHASE_PARA_PITCH_MIN if self._parachuting else _CHASE_PITCH_MIN
+                    )
+                    pitch_max = (
+                        _CHASE_PARA_PITCH_MAX if self._parachuting else _CHASE_PITCH_MAX
+                    )
+                    self._chase_pitch = max(
+                        pitch_min,
+                        min(pitch_max, self._chase_pitch + dy * 55.0),
+                    )
                 self._update_camera()
             self.last_x = x
             self.last_y = y

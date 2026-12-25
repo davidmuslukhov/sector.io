@@ -1,4 +1,4 @@
-"""Free Roam guns: pistol, pump shotgun, fire, reload, and short-lived bullets."""
+"""Free Roam guns: pistol, pump shotgun, sniper, fire, reload, and bullets."""
 
 from __future__ import annotations
 
@@ -7,17 +7,18 @@ from dataclasses import dataclass, field
 
 from panda3d.core import Material, NodePath
 
-from city.mesh import box_instance
+from city.mesh import box_instance, cylinder_instance
 from city.pedestrians import NpcPedestrians
 
 WEAPON_PISTOL = "pistol"
 WEAPON_SHOTGUN = "shotgun"
+WEAPON_SNIPER = "sniper"
 
 # Keyboard slots 1–0. Empty slots are reserved for later guns.
 WEAPON_SLOTS: dict[str, str | None] = {
     "1": WEAPON_PISTOL,
     "2": WEAPON_SHOTGUN,
-    "3": None,
+    "3": WEAPON_SNIPER,
     "4": None,
     "5": None,
     "6": None,
@@ -50,6 +51,8 @@ class WeaponSpec:
     muzzle_forward: float = _MUZZLE_FORWARD
     fire_shake: float = 0.18
     bullet_size: tuple[float, float, float] = (0.06, 0.14, 0.06)
+    has_scope: bool = False
+    reload_s: float = _RELOAD_S
 
 
 WEAPONS: dict[str, WeaponSpec] = {
@@ -70,6 +73,19 @@ WEAPONS: dict[str, WeaponSpec] = {
         muzzle_forward=0.78,
         fire_shake=0.34,
         bullet_size=(0.05, 0.09, 0.05),
+    ),
+    WEAPON_SNIPER: WeaponSpec(
+        weapon_id=WEAPON_SNIPER,
+        name="Sniper",
+        mag_size=5,
+        bullet_speed=96.0,
+        bullet_life=1.75,
+        hit_radius=0.32,
+        muzzle_forward=0.98,
+        fire_shake=0.44,
+        bullet_size=(0.04, 0.22, 0.04),
+        has_scope=True,
+        reload_s=5.5,
     ),
 }
 
@@ -148,6 +164,79 @@ def make_shotgun(parent: NodePath) -> NodePath:
     return root
 
 
+def make_sniper(parent: NodePath) -> NodePath:
+    """Procedural scoped rifle; local +Y is barrel-forward. Hidden by default."""
+    root = parent.attachNewNode("sniper")
+    metal = _mat((0.14, 0.15, 0.16), shininess=36.0)
+    dark = _mat((0.08, 0.08, 0.09), shininess=24.0)
+    wood = _mat((0.34, 0.22, 0.12), ambient_scale=0.42, shininess=10.0)
+    glass = _mat(
+        (0.22, 0.42, 0.58),
+        ambient_scale=0.55,
+        specular=(0.7, 0.8, 0.9),
+        shininess=80.0,
+    )
+
+    receiver = box_instance(root, 0.065, 0.28, 0.08)
+    receiver.setPos(0.0, 0.04, 0.03)
+    receiver.setMaterial(metal, 1)
+
+    barrel = box_instance(root, 0.032, 0.62, 0.032)
+    barrel.setPos(0.0, 0.46, 0.045)
+    barrel.setMaterial(dark, 1)
+
+    muzzle = box_instance(root, 0.04, 0.06, 0.04)
+    muzzle.setPos(0.0, 0.78, 0.045)
+    muzzle.setMaterial(metal, 1)
+
+    bolt = box_instance(root, 0.08, 0.05, 0.03)
+    bolt.setPos(0.05, 0.02, 0.05)
+    bolt.setMaterial(dark, 1)
+
+    grip = box_instance(root, 0.045, 0.07, 0.13)
+    grip.setPos(0.0, -0.06, -0.06)
+    grip.setMaterial(wood, 1)
+
+    stock = box_instance(root, 0.05, 0.28, 0.09)
+    stock.setPos(0.0, -0.26, -0.005)
+    stock.setMaterial(wood, 1)
+
+    cheek = box_instance(root, 0.045, 0.12, 0.04)
+    cheek.setPos(0.0, -0.2, 0.05)
+    cheek.setMaterial(wood, 1)
+
+    # Scope tube sits above the receiver; cylinders are authored along +X.
+    mount_f = box_instance(root, 0.03, 0.03, 0.05)
+    mount_f.setPos(0.0, 0.14, 0.085)
+    mount_f.setMaterial(dark, 1)
+    mount_r = box_instance(root, 0.03, 0.03, 0.05)
+    mount_r.setPos(0.0, 0.0, 0.085)
+    mount_r.setMaterial(dark, 1)
+
+    tube = cylinder_instance(root, 0.028, 0.2, segments=10)
+    tube.setH(90.0)
+    tube.setPos(0.0, 0.07, 0.125)
+    tube.setMaterial(dark, 1)
+
+    bell_f = cylinder_instance(root, 0.038, 0.045, segments=10)
+    bell_f.setH(90.0)
+    bell_f.setPos(0.0, 0.18, 0.125)
+    bell_f.setMaterial(metal, 1)
+
+    bell_r = cylinder_instance(root, 0.034, 0.04, segments=10)
+    bell_r.setH(90.0)
+    bell_r.setPos(0.0, -0.04, 0.125)
+    bell_r.setMaterial(metal, 1)
+
+    lens = cylinder_instance(root, 0.03, 0.012, segments=10)
+    lens.setH(90.0)
+    lens.setPos(0.0, 0.205, 0.125)
+    lens.setMaterial(glass, 1)
+
+    root.hide()
+    return root
+
+
 @dataclass
 class _Bullet:
     node: NodePath
@@ -201,7 +290,11 @@ class GunState:
 
     @property
     def two_handed(self) -> bool:
-        return self.weapon_id == WEAPON_SHOTGUN
+        return self.weapon_id in (WEAPON_SHOTGUN, WEAPON_SNIPER)
+
+    @property
+    def has_scope(self) -> bool:
+        return self.spec.has_scope
 
     @property
     def fire_shake(self) -> float:
@@ -269,7 +362,7 @@ class GunState:
             )
         self._ammo[self.weapon_id] -= 1
         if self._ammo[self.weapon_id] <= 0:
-            self._reload_t[self.weapon_id] = _RELOAD_S
+            self._reload_t[self.weapon_id] = spec.reload_s
         return True
 
     def update(
