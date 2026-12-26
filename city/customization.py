@@ -838,6 +838,15 @@ class GarageShowroom:
         luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
         return (0.08, 0.07, 0.1, 1) if luminance > 0.48 else _UI_INK
 
+    def _with_click(self, command: Callable) -> Callable:
+        def _wrapped(*args):
+            audio = getattr(self._app, "_audio", None)
+            if audio is not None:
+                audio.play("ui_click")
+            return command(*args)
+
+        return _wrapped
+
     def _ui_button(
         self,
         text: str,
@@ -865,7 +874,7 @@ class GarageShowroom:
             frameColor=frame_color,
             relief=1,
             borderWidth=border,
-            command=command,
+            command=self._with_click(command),
             extraArgs=extra_args or [],
         )
 
@@ -1080,7 +1089,7 @@ class GarageShowroom:
             frameColor=(*rgb, 1),
             relief=1,
             borderWidth=(0.06, 0.06) if selected else (0.02, 0.02),
-            command=command,
+            command=self._with_click(command),
             extraArgs=extra_args or [],
         )
 

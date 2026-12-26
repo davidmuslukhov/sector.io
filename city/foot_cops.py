@@ -132,6 +132,7 @@ class FootCopManager:
         self._wanted_level = 0
         self.cops: list[FootCop] = []
         self.bullets: list[_CopBullet] = []
+        self.fired = False
         self._parked: list[ParkedCar] = []
         self._root.hide()
         self._bullet_root.hide()
@@ -218,6 +219,7 @@ class FootCopManager:
         """Advance cops. Returns damage dealt to the player this tick."""
         if dt <= 0.0:
             return 0.0
+        self.fired = False
         self._wanted_level = max(0, int(wanted_level))
         target = self._count
         if wanted:
@@ -543,6 +545,7 @@ class FootCopManager:
         )
         cooldown = max(0.52, _FIRE_COOLDOWN - 0.11 * max(0, self._wanted_level - 1))
         cop.fire_cd = cooldown * self._rng.uniform(0.88, 1.12)
+        self.fired = True
 
     def _update_bullets(
         self,

@@ -26,6 +26,7 @@ from direct.gui.DirectGui import DirectButton, DirectFrame, DirectLabel
 from direct.gui.OnscreenText import OnscreenText
 from direct.showbase.ShowBase import ShowBase
 
+from city.audio import AudioSnapshot, GameAudio
 from city.airport import (
     airport_footprint,
     airport_north_extent,
@@ -98,7 +99,7 @@ from city.timeofday import Atmosphere, TimeOfDay
 from city.traffic_lights import build_traffic_lights
 from city.trees import build_ambiance_trees
 from city.university import build_university, university_radius
-from city.weather import PrecipitationFX, WeatherCycle, apply_weather
+from city.weather import PrecipitationFX, WeatherCycle, WeatherKind, apply_weather
 
 # Outer ring highway; city grid sits inside its inner edge.
 _HIGHWAY_WIDTH = 5.0
@@ -353,6 +354,7 @@ class CityApp(ShowBase):
         self._car_speed = 0.0
         self._ped_vz = 0.0
         self._ped_air_z = 0.0
+        self._ped_grounded = True
         self._jump_latched = False
         self._punch_t = 0.0
         self._scoped = False
@@ -391,6 +393,11 @@ class CityApp(ShowBase):
         self._race_best_time = load_best_time()
         self._race_best_place = load_best_place()
         self._loot_footprints: list[tuple[float, float, float, float]] = []
+        self._race_audio_phase = ""
+        self._race_audio_countdown = ""
+        self._race_audio_wrong_way = False
+        self._race_audio_lap_split = ""
+        self._race_audio_finished = False
 
         self._world = self.render.attachNewNode("world")
         self._colliders = CollisionWorld(cell_size=8.0)
@@ -435,6 +442,8 @@ class CityApp(ShowBase):
         self._raise_hud_above_scope()
         self._camera_shake = 0.0
         self._world.hide()
+        self._audio = GameAudio(self, enabled=screenshot is None)
+        self.taskMgr.add(self._audio_task, "game-audio")
         if screenshot:
             self._start_driving()
         else:
@@ -542,7 +551,7 @@ class CityApp(ShowBase):
             frameColor=(0.12, 0.72, 0.28, 1),
             relief=1,
             borderWidth=(0.03, 0.03),
-            command=self._start_driving,
+            command=self._menu_click(self._start_driving),
         )
         DirectButton(
             text="Free Roam",
@@ -555,7 +564,7 @@ class CityApp(ShowBase):
             frameColor=(0.15, 0.45, 0.85, 1),
             relief=1,
             borderWidth=(0.03, 0.03),
-            command=self._start_free_roam,
+            command=self._menu_click(self._start_free_roam),
         )
         DirectButton(
             text="Racing",
@@ -568,7 +577,7 @@ class CityApp(ShowBase):
             frameColor=(0.85, 0.25, 0.18, 1),
             relief=1,
             borderWidth=(0.03, 0.03),
-            command=self._start_racing,
+            command=self._menu_click(self._start_racing),
         )
         DirectButton(
             text="Garage",
@@ -581,7 +590,7 @@ class CityApp(ShowBase):
             frameColor=(0.62, 0.22, 0.78, 1),
             relief=1,
             borderWidth=(0.03, 0.03),
-            command=self._enter_garage,
+            command=self._menu_click(self._enter_garage),
         )
         DirectButton(
             text="Map View",
@@ -594,9 +603,19 @@ class CityApp(ShowBase):
             frameColor=(0.95, 0.82, 0.12, 1),
             relief=1,
             borderWidth=(0.03, 0.03),
-            command=self._enter_map_mode,
+            command=self._menu_click(self._enter_map_mode),
         )
         self.accept("escape", sys.exit)
+        if hasattr(self, "_audio"):
+            self._audio.enter_mode("title")
+
+    def _menu_click(self, action):
+        def _go():
+            if hasattr(self, "_audio"):
+                self._audio.play("ui_click")
+            action()
+
+        return _go
 
     def _dismiss_title(self) -> None:
         title = getattr(self, "_title_root", None)
@@ -668,6 +687,9 @@ class CityApp(ShowBase):
         self._reset_chase_camera(on_foot=False)
         self._bind_controls()
         self._roll_new_fare()
+        self._audio.enter_mode("taxi")
+        self._audio.play("shift_start", volume=0.7)
+        self._audio.play("horn", volume=0.55)
         if hasattr(self, "_patrol_hud"):
             self._patrol_hud.show()
             self._update_patrol_hud()
@@ -754,6 +776,7 @@ class CityApp(ShowBase):
         self._player_car.show()
         self._clear_trails()
         self._world.hide()
+        self._audio.enter_mode("title")
         self._show_title_screen()
 
     def _start_free_roam(self) -> None:
@@ -831,6 +854,7 @@ class CityApp(ShowBase):
         self._update_camera()
         if not self.taskMgr.hasTaskNamed("time-of-day"):
             self.taskMgr.add(self._time_task, "time-of-day")
+        self._audio.enter_mode("freeroam")
 
     def _exit_free_roam(self) -> None:
         if not (self._playing and self._free_roam):
@@ -885,6 +909,7 @@ class CityApp(ShowBase):
             self._enforcement_flash.hide()
         self._minimap.hide()
         self._world.hide()
+        self._audio.enter_mode("title")
         self._show_title_screen()
 
     def _start_racing(self) -> None:
@@ -930,6 +955,11 @@ class CityApp(ShowBase):
         self._apply_current_atmosphere(update_sky=True)
         self._clock_text.show()
         self._race.begin(self._player_car)
+        self._race_audio_phase = "countdown"
+        self._race_audio_countdown = ""
+        self._race_audio_wrong_way = False
+        self._race_audio_lap_split = ""
+        self._race_audio_finished = False
         self._reset_chase_camera(on_foot=False)
         self._bind_controls()
         if hasattr(self, "_score_hud"):
@@ -958,6 +988,7 @@ class CityApp(ShowBase):
         self._update_camera()
         if not self.taskMgr.hasTaskNamed("time-of-day"):
             self.taskMgr.add(self._time_task, "time-of-day")
+        self._audio.enter_mode("racing")
 
     def _restart_race(self) -> None:
         if not (self._playing and self._racing):
@@ -967,6 +998,7 @@ class CityApp(ShowBase):
         self._race.restart(self._player_car)
         self._clear_trails()
         self._reset_chase_camera(on_foot=False)
+        self._audio.enter_mode("racing")
         if hasattr(self, "_prompt_hud"):
             self._set_prompt_hud_text("R restart · Backspace menu")
 
@@ -1005,6 +1037,7 @@ class CityApp(ShowBase):
         self._player_car.show()
         self._clear_trails()
         self._world.hide()
+        self._audio.enter_mode("title")
         self._show_title_screen()
 
     def _enter_map_mode(self) -> None:
@@ -1027,6 +1060,7 @@ class CityApp(ShowBase):
             self._set_prompt_hud_text("WASD pan · Wheel zoom · Backspace menu")
             self._prompt_hud.show()
         self._update_map_camera()
+        self._audio.enter_mode("map")
 
     def _exit_map_mode(self) -> None:
         if not self._map_mode:
@@ -1047,6 +1081,7 @@ class CityApp(ShowBase):
             # Keep trees off the minimap camera (bit 1) like initial setup.
             self._trees.hide(BitMask32.bit(1))
         self._world.hide()
+        self._audio.enter_mode("title")
         self._show_title_screen()
 
     def _enter_garage(self) -> None:
@@ -1064,6 +1099,7 @@ class CityApp(ShowBase):
         if hasattr(self, "_trails"):
             self._trails.set_parent(self._garage.showroom_root)
         self._garage.open(self._player_car, self._car_look)
+        self._audio.enter_mode("garage")
 
     def _exit_garage(self, save: bool = True, next_mode: str | None = None) -> None:
         if not self._garage_mode:
@@ -1084,6 +1120,7 @@ class CityApp(ShowBase):
         elif next_mode == "race":
             self._start_racing()
         else:
+            self._audio.enter_mode("title")
             self._show_title_screen()
 
     def _bind_map_controls(self) -> None:
@@ -1793,6 +1830,7 @@ class CityApp(ShowBase):
         if not self._driving_session() or self._shift.over:
             return
         ended = self._shift.apply_skip_penalty()
+        self._audio.play("fare_skip", volume=0.7)
         self._shift_bonus_flash = f"-{SHIFT_SKIP_PENALTY:.0f}s"
         self._shift_bonus_timer = 1.4
         self._update_shift_hud()
@@ -1841,6 +1879,7 @@ class CityApp(ShowBase):
             self._fare_hud.hide()
         self._update_shift_hud()
         self._show_shift_results()
+        self._audio.play("time_up", volume=0.8)
         if hasattr(self, "_prompt_hud"):
             self._set_prompt_hud_text("R new shift | Backspace menu")
             self._prompt_hud.show()
@@ -2000,6 +2039,7 @@ class CityApp(ShowBase):
         self._pickup_zone.hide()
         self._dropoff_zone.show()
         self._passenger.begin_board(self._player_car)
+        self._audio.play("fare_pickup", volume=0.75)
         self._gps_guidance.set_line_color(DROPOFF_LINE_COLOR)
         car_pos = self._player_car.getPos()
         path = self._gps.set_destination(car_pos, self._fare_dropoff)
@@ -2042,6 +2082,7 @@ class CityApp(ShowBase):
         self._update_score_hud()
         self._update_fare_hud()
         self._show_receipt(payout)
+        self._audio.play("fare_complete", volume=0.85)
         self._fare_receipt_pending = True
         if self.taskMgr.hasTaskNamed("fare-receipt"):
             self.taskMgr.remove("fare-receipt")
@@ -2182,6 +2223,7 @@ class CityApp(ShowBase):
         self._health = max(0.0, self._health - amount)
         self._health_hurt_t = _HEALTH_REGEN_DELAY
         self._camera_shake = max(self._camera_shake, min(0.45, 0.12 + amount * 0.012))
+        self._audio.play("hurt", volume=0.7)
         self._update_health_hud()
         if self._health <= 0.0:
             self._pending_waste = True
@@ -2512,6 +2554,12 @@ class CityApp(ShowBase):
                 self._flash_enforcement(event.message)
             if event.shake > 0.0:
                 self._camera_shake = max(self._camera_shake, event.shake)
+            if event.kind == "ticket":
+                self._audio.play("ticket", volume=0.8)
+            elif event.kind == "escape":
+                self._audio.play("escape", volume=0.75)
+            elif event.kind == "warning":
+                self._audio.play("warning", volume=0.7)
 
     def _all_cop_positions(self) -> list[tuple[float, float]]:
         positions: list[tuple[float, float]] = []
@@ -2564,6 +2612,14 @@ class CityApp(ShowBase):
                 self._camera_shake = max(self._camera_shake, event.shake)
             if event.kind == "arrest":
                 busted = True
+            elif event.kind == "warning":
+                self._audio.play("warning", volume=0.7)
+            elif event.kind == "heat":
+                self._audio.play("wanted", volume=0.8)
+            elif event.kind == "radio":
+                self._audio.play("radio", volume=0.75)
+            elif event.kind == "escape":
+                self._audio.play("escape", volume=0.75)
         if busted:
             self._bust_player()
 
@@ -2610,6 +2666,7 @@ class CityApp(ShowBase):
         self._pending_waste = False
         self._reset_player_health()
         self._flash_enforcement(message, duration=2.2)
+        self._audio.play("busted" if message == "BUSTED" else "wasted", volume=0.9)
 
     def _tick_free_roam_crime(self, dt: float) -> None:
         if not hasattr(self, "_crime"):
@@ -2657,6 +2714,8 @@ class CityApp(ShowBase):
                 airborne=airborne,
                 player_radius=hit_radius,
             )
+            if self._foot_cops.fired:
+                self._audio.play("cop_shot", volume=0.55)
             if shot_damage > 0.0:
                 self._apply_player_damage(shot_damage)
         foot_pos = (
@@ -2725,6 +2784,82 @@ class CityApp(ShowBase):
             self._precip.set_mode(None, 0.0)
             return
         self._precip.set_mode(kind, intensity)
+
+    def _audio_mode(self) -> str:
+        if self._garage_mode:
+            return "garage"
+        if self._map_mode:
+            return "map"
+        if self._playing and self._racing:
+            return "racing"
+        if self._playing and self._free_roam:
+            return "freeroam"
+        if self._playing:
+            return "taxi"
+        return "title"
+
+    def _audio_snapshot(self) -> AudioSnapshot:
+        mode = self._audio_mode()
+        kind, intensity = self._weather.precip_intensity()
+        rain = intensity if kind is WeatherKind.RAIN else 0.0
+        snow = intensity if kind is WeatherKind.SNOW else 0.0
+        hour = self._time_of_day.hour
+        night = 1.0 if hour >= 19.5 or hour < 5.5 else 0.0
+        siren = False
+        if mode == "freeroam" and hasattr(self, "_crime"):
+            siren = bool(self._crime.wanted)
+        elif mode == "taxi" and hasattr(self, "_enforcement"):
+            siren = bool(self._enforcement.pursuing_nodes())
+        walking = False
+        sprinting = False
+        grounded = True
+        max_speed = _CAR_MAX_SPEED
+        if mode == "racing":
+            max_speed = _RACE_MAX_SPEED
+        elif self._in_plane:
+            max_speed = _PLANE_MAX_SPEED
+        if mode == "freeroam" and not self._in_vehicle and not self._parachuting:
+            moving = bool(self._keys.get("w") or self._keys.get("s"))
+            walking = moving
+            sprinting = bool(self._keys.get("shift")) and bool(self._keys.get("w"))
+            grounded = bool(self._ped_grounded)
+        throttle = bool(self._keys.get("w"))
+        reloading = bool(
+            mode == "freeroam"
+            and hasattr(self, "_gun")
+            and self._gun.equipped
+            and self._gun.reloading
+        )
+        return AudioSnapshot(
+            mode=mode,
+            speed=self._car_speed,
+            max_speed=max_speed,
+            throttle=throttle,
+            in_vehicle=bool(self._in_vehicle and mode in {"taxi", "freeroam", "racing"}),
+            in_plane=bool(self._in_plane),
+            parachuting=bool(self._parachuting),
+            walking=walking,
+            sprinting=sprinting,
+            grounded=grounded if not self._parachuting else False,
+            rain=rain,
+            snow=snow,
+            night=night,
+            siren=siren,
+            hit_solid=bool(getattr(self, "_last_hit_solid", False)),
+            reloading=reloading,
+            race_phase=self._race_audio_phase if mode == "racing" else "",
+            race_countdown=self._race_audio_countdown if mode == "racing" else "",
+            race_wrong_way=self._race_audio_wrong_way if mode == "racing" else False,
+            race_lap_split=self._race_audio_lap_split if mode == "racing" else "",
+            race_finished=self._race_audio_finished if mode == "racing" else False,
+            shift_low=bool(mode == "taxi" and self._shift.low_time),
+        )
+
+    def _audio_task(self, task):
+        dt = min(self.clock.getDt(), 0.05)
+        if hasattr(self, "_audio"):
+            self._audio.update(dt, self._audio_snapshot())
+        return task.cont
 
     def _time_task(self, task):
         if not self._playing:
@@ -3012,6 +3147,7 @@ class CityApp(ShowBase):
         payout = self._loot.try_loot(px, py)
         if payout is None:
             return
+        self._audio.play("loot", volume=0.8)
         self._cash += payout
         self._update_score_hud()
         self._maybe_update_freeroam_high_score()
@@ -3040,6 +3176,7 @@ class CityApp(ShowBase):
         if self._in_vehicle or self._parachuting:
             return
         self._gun.equipped = not self._gun.equipped
+        self._audio.play("ui_click", volume=0.55)
         if self._gun.equipped:
             self._punch_t = 0.0
         self._sync_weapon_visual()
@@ -3060,6 +3197,7 @@ class CityApp(ShowBase):
         if not self._gun.select(weapon):
             return
         self._gun.equipped = True
+        self._audio.play("ui_click", volume=0.55)
         self._punch_t = 0.0
         self._sync_weapon_visual()
         self._sync_sniper_scope()
@@ -3260,7 +3398,16 @@ class CityApp(ShowBase):
                 heading += self._chase_yaw_offset
             if self._gun.try_fire(ped.getX(), ped.getY(), heading):
                 self._camera_shake = max(self._camera_shake, self._gun.fire_shake)
+                weapon = self._gun.weapon_id
+                if weapon == "shotgun":
+                    self._audio.play("gun_shotgun", volume=0.9)
+                elif weapon == "sniper":
+                    self._audio.play("gun_sniper", volume=0.9)
+                else:
+                    self._audio.play("gun_pistol", volume=0.85)
                 self._update_prompt_hud()
+            elif self._gun.ammo <= 0 or self._gun.reloading:
+                self._audio.play("gun_empty", volume=0.55)
             return
         self._try_punch()
 
@@ -3269,6 +3416,7 @@ class CityApp(ShowBase):
         if self._punch_t > 0.0 or self._gun.equipped:
             return
         self._punch_t = _PUNCH_DURATION
+        self._audio.play("punch", volume=0.55)
 
     def _apply_punch_hit(self) -> None:
         """Melee check in front of the player; knocks pedestrians and cops down."""
@@ -3301,12 +3449,14 @@ class CityApp(ShowBase):
             )
         if shake > 0.0:
             self._camera_shake = max(self._camera_shake, shake)
+            self._audio.play("hit", volume=0.7)
             self._report_free_roam_crime("assault", ped.getX(), ped.getY())
 
     def _enter_vehicle(self, car: ParkedCar) -> None:
         self._holster_gun()
         self._driven_parked = car
         self._in_vehicle = True
+        self._audio.play("door", volume=0.7)
         self._in_plane = False
         self._car_speed = 0.0
         self._player_ped.hide()
@@ -3327,6 +3477,7 @@ class CityApp(ShowBase):
         self._plane_pitch = self._plane.getP()
         self._plane_vz = 0.0
         self._player_ped.hide()
+        self._audio.play("door", volume=0.7)
         reset_player_anim(self._player_ped, surface_z=self._road_surface_z)
         self._reset_ped_jump()
         self._reset_chase_camera(on_foot=False, plane=True)
@@ -3357,6 +3508,7 @@ class CityApp(ShowBase):
         self._driven_parked = None
         self._in_vehicle = False
         self._car_speed = 0.0
+        self._audio.play("door", volume=0.65)
         self._reset_chase_camera(on_foot=True)
         self._update_prompt_hud()
 
@@ -3400,6 +3552,8 @@ class CityApp(ShowBase):
         plane.setP(0.0)
         plane.setR(0.0)
         plane.setZ(self._road_surface_z)
+        if not force:
+            self._audio.play("door", volume=0.65)
         self._reset_chase_camera(on_foot=True)
         self._update_prompt_hud()
 
@@ -3420,6 +3574,8 @@ class CityApp(ShowBase):
         self._plane_pitch = 0.0
         self._plane_vz = 0.0
         self._parachuting = True
+        self._ped_grounded = False
+        self._audio.play("chute", volume=0.75)
         self._ped_air_z = pz - self._road_surface_z
         self._ped_vz = -_PARA_DESCENT * 0.35
         self._jump_latched = True
@@ -3638,6 +3794,7 @@ class CityApp(ShowBase):
                     self._camera_shake = max(self._camera_shake, shake)
                 if self._gun.hit_pedestrian or self._gun.hit_cop:
                     ped = self._player_ped
+                    self._audio.play("hit", volume=0.7)
                     self._report_free_roam_crime("assault", ped.getX(), ped.getY())
                 if self._camera_shake > 0.0:
                     self._camera_shake = max(0.0, self._camera_shake - dt)
@@ -3763,6 +3920,11 @@ class CityApp(ShowBase):
             self._race_hud_text = status
             self._race_hud.setText(status)
 
+        self._race_audio_phase = hud.phase
+        self._race_audio_countdown = hud.countdown_label
+        self._race_audio_wrong_way = bool(hud.wrong_way and hud.phase == "racing")
+        self._race_audio_lap_split = hud.lap_split_label
+        self._race_audio_finished = bool(hud.finished)
         banner = hud.countdown_label
         if hud.wrong_way and hud.phase == "racing":
             banner = "WRONG WAY"
@@ -3836,6 +3998,8 @@ class CityApp(ShowBase):
         z = self._road_surface_z + self._ped_air_z
         if self._ped_air_z <= support + 0.05:
             self._parachuting = False
+            self._ped_grounded = True
+            self._audio.play("land", volume=0.6)
             self._ped_air_z = support
             self._ped_vz = 0.0
             self._jump_latched = bool(self._keys.get("space"))
@@ -3955,6 +4119,8 @@ class CityApp(ShowBase):
             if grounded and self._ped_air_z > support + 1e-4:
                 grounded = False
                 self._ped_vz = min(self._ped_vz, 0.0)
+
+        self._ped_grounded = bool(grounded)
 
         if self._punch_t > 0.0:
             prev = self._punch_t
